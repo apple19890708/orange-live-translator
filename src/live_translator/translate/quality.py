@@ -4,6 +4,7 @@
    （「參考以下術語表…翻譯成簡體中文：」）當成譯文輸出。
 2. 殘留日文假名：不認得的片假名（ジューツー）原樣留下。
 3. 殘留羅馬拼音：句子被切在詞中間時，碎片（ますー → masu）被拼成羅馬字。
+4. 把前文也翻進來（英文，Hy-MT2-1.8B）：譯文出現「【背景資訊】」，或長度遠超過原文應有的長度。
 """
 from __future__ import annotations
 
@@ -13,7 +14,9 @@ from typing import Sequence
 
 # Sakura 官方模板裡的字（簡體與轉換後的繁體都要抓）
 _LEAK_MARKERS = ("术语表", "術語表", "历史翻译", "歷史翻譯", "翻译成简体", "翻譯成簡體",
-                 "src->dst", "历史剧情", "歷史劇情")
+                 "src->dst", "历史剧情", "歷史劇情",
+                 # Hy-MT 官方前文格式
+                 "背景信息", "背景資訊", "待翻译文本", "待翻譯文字", "待翻譯文本")
 _KANA = re.compile(r"[ぁ-ゖァ-ヺ]{2,}")
 _LATIN_WORD = re.compile(r"[A-Za-z]{3,}")
 _LATIN_ANY = re.compile(r"[A-Za-z]")
@@ -31,6 +34,16 @@ def leaked_prompt(target: str, context: Sequence[tuple[str, str]] = ()) -> bool:
         return True
     copied = sum(1 for _s, ct in context if ct and len(ct) >= 4 and ct in t)
     return copied >= 2
+
+
+def too_long(target: str, source: str) -> bool:
+    """英文原文：中文譯文的字數通常是英文字母數的 3～5 成；超過 1 倍（且至少 20 字）多半是把前文也翻進來了。"""
+    src = source or ""
+    letters = len(_LATIN_ANY.findall(src))
+    if letters < 0.6 * max(1, len(re.sub(r"\s", "", src))):
+        return False          # 不是英文為主的句子（日文的長度比例不同）
+    t = re.sub(r"\s", "", target or "")
+    return len(t) >= 20 and len(t) > 1.0 * letters
 
 
 def leftover_kana(target: str) -> bool:
@@ -55,7 +68,7 @@ def problems(target: str, source: str, context: Sequence[tuple[str, str]] = (),
     for w in sorted(allowed, key=len, reverse=True):
         target = (target or "").replace(w, "")
     out = []
-    if leaked_prompt(target, context):
+    if leaked_prompt(target, context) or too_long(target, source):
         out.append("leak")
     if leftover_kana(target):
         out.append("kana")

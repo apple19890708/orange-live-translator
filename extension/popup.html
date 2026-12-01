@@ -28,14 +28,17 @@
       <option value="en">英文</option>
     </select>
   </div>
-  <div class="row"><label for="enabled">顯示字幕（Alt+T）</label><input type="checkbox" id="enabled"></div>
-  <div class="row"><label for="mode">模式</label>
-    <select id="mode">
-      <option value="auto">自動</option>
-      <option value="subs">只翻譯影片字幕</option>
-      <option value="live">只用即時聽譯</option>
+  <div class="row"><label for="overlayMode">桌面字幕視窗</label>
+    <select id="overlayMode">
+      <option value="auto">只在聽譯時顯示</option>
+      <option value="always">一直顯示</option>
+      <option value="hidden">隱藏</option>
     </select>
   </div>
+  <div class="row"><label for="enabled">影片上顯示字幕翻譯（Alt+T）</label><input type="checkbox" id="enabled"></div>
+  <div><button id="subsRetry" title="翻到一半停住、出現「翻譯中斷」時按：從目前播放位置接著翻，翻好的不重翻">繼續翻譯影片字幕</button>
+    <button id="subsClear" title="刪掉這部影片已翻好的字幕，重新翻譯">清除這部影片的翻譯</button></div>
+  <small id="subsInfo"></small>
   <div class="row"><label for="showSource">顯示原文</label><input type="checkbox" id="showSource"></div>
   <div class="row"><label for="fontSize">字級</label><input type="number" id="fontSize" min="12" max="60"></div>
   <div class="row"><label for="serverUrl">服務位址</label><input id="serverUrl" style="width:150px"></div>

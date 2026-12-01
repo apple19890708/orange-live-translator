@@ -28,5 +28,13 @@
   padding: 2px 10px;
   font-size: 12px;
 }
+/* 狀態提示（沒有字幕、直播中、開始聽譯）：比翻譯進度明顯一點 */
+.lt-status.lt-hint {
+  color: #ffd29a;
+  background: rgba(0, 0, 0, 0.75);
+  border: 1px solid rgba(255, 160, 60, 0.7);
+  font-size: 15px;
+  padding: 4px 14px;
+}
 /* 我們的字幕開著時，把 YouTube 原本的字幕往上推一點，避免重疊 */
 .ytp-caption-window-bottom { margin-bottom: 70px !important; }

@@ -4,6 +4,9 @@
   .venv\\Scripts\\python.exe tuning\\run_cases.py            全部案例
   .venv\\Scripts\\python.exe tuning\\run_cases.py C03 C04    只跑指定案例
   .venv\\Scripts\\python.exe tuning\\run_cases.py --note "改了XX"   報告裡記下這次改了什麼
+  .venv\\Scripts\\python.exe tuning\\run_cases.py C12 C13 --warmup 300
+      長時間串流模式：每個案例前面先接 300 秒同一位主播（白玖ウタノ）的真實錄音，一路連續辨識、翻譯，
+      只檢查案例那一段。用來重現「案例單獨跑都對、長時間直播才錯」的問題（C12、C13）。
 
 結束代碼：有「退步」（不在 known_fail 的檢查失敗）時為 1。
 """
@@ -34,6 +37,29 @@ from live_translator.translate import build_translator  # noqa: E402
 from live_translator.translate.worker import TranslationWorker  # noqa: E402
 
 SR = 16000
+# --warmup 用的暖身錄音：白玖ウタノ的基準錄音（C08～C13 都是她的直播），依序接起來取最後 N 秒
+WARMUP_FILES = [HERE / "benchmark" / "utano_announce.pcm"] + sorted((HERE / "benchmark" / "mae").glob("*.pcm"))
+
+
+def warmup_audio(seconds: float) -> np.ndarray:
+    """回傳 seconds 秒的暖身錄音（不夠長就全部）。"""
+    if seconds <= 0:
+        return np.zeros(0, np.float32)
+    parts = [load_audio(str(f)) for f in WARMUP_FILES if f.exists()]
+    audio = np.concatenate(parts) if parts else np.zeros(0, np.float32)
+    return audio[-int(seconds * SR):]
+
+
+def with_warmup(audio: np.ndarray, warm: np.ndarray) -> tuple[np.ndarray, float]:
+    """暖身錄音＋1 秒靜音＋案例錄音；回傳接好的錄音和案例開始的秒數。"""
+    if warm.size == 0:
+        return audio, 0.0
+    gap = np.zeros(SR, np.float32)
+    return np.concatenate([warm, gap, audio]), (warm.size + gap.size) / SR
+
+
+# 延遲修正的統計（累計）：重聽幾句、換掉幾句
+REVISE_STATS = {"checked": 0, "changed": 0}
 
 
 def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent]:
@@ -43,6 +69,9 @@ def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent
     def deliver(ev: SubtitleEvent) -> None:
         if ev.state == "final":
             finals[ev.id] = ev
+        elif ev.state == "revise" and ev.id in finals:   # 延遲修正（asr.revise_after_s）：換成重聽的原文
+            finals[ev.id] = SubtitleEvent(ev.id, "final", ev.source, start=ev.start, end=ev.end, lang=ev.lang)
+            REVISE_STATS["changed"] += 1
         elif ev.state in ("retract", "drop"):
             finals.pop(ev.id, None)
 
@@ -50,7 +79,7 @@ def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent
                     split=bool(cfg.asr.get("resegment_split", True)))
 
     def route(ev: SubtitleEvent) -> None:
-        if corrections and ev.state in ("partial", "final") and ev.source:
+        if corrections and ev.state in ("partial", "final", "revise") and ev.source:
             ev.source = apply_corrections(ev.source, corrections)
         seg.feed(ev)
 
@@ -68,19 +97,51 @@ def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent
     time.sleep(3)
     r.stop()
     seg.flush()
+    REVISE_STATS["checked"] += r.revise_checks
     return sorted(finals.values(), key=lambda e: (e.start, e.id))
+
+
+# B1 評測的統計（累計）：重翻幾次、改了幾句、重翻結果有問題沒採用幾句
+LOOKAHEAD_STATS = {"tried": 0, "changed": 0, "bad": 0}
 
 
 def translate(finals: list[SubtitleEvent], translator, cfg) -> list[tuple[SubtitleEvent, str]]:
     w = TranslationWorker(translator, lambda e: None, int(cfg.translate.get("context_sentences", 4)),
                          memory_size=int(cfg.translate.get("memory_size", 0)))
     out = []
+    # B1 實驗（只在評測模擬）：下一句定稿後，把上一句連同下一句原文一起重翻，取第一行當上一句的新譯文
+    look = float(cfg.translate.get("lookahead_gap_s", 0) or 0)
+    from live_translator.translate.fillers import strip_ja_fillers
+
+    prev = None  # (out 的索引, 原文, 翻上一句時的前文)
+    stats = LOOKAHEAD_STATS  # cfg.translate 每次讀取都是新的複本，統計要放模組變數
     for ev in finals:
+        ctx_before = list(w.context)
         res = w._translate([ev])
+        mt = strip_ja_fillers(ev.source) if (ev.lang or "ja") == "ja" else ev.source
+        if look and prev is not None and mt and ev.start - out[prev[0]][0].end <= look:
+            k, pmt, pctx = prev
+            try:
+                new = translator.translate_batch([pmt, mt], pctx, out[k][0].lang or "ja")[0]
+            except Exception:
+                new = ""
+            stats["tried"] += 1
+            # 重翻的譯文有問題（殘留假名、吐出提示詞…）就沿用原本的，和即時程式的品質檢查一致
+            from live_translator.translate.quality import problems
+
+            keep = [v for g, v in (getattr(translator, "glossary", None) or {}).items() if g and v and g in pmt]
+            if new and problems(new, pmt, pctx, keep):
+                stats["bad"] += 1
+                new = ""
+            if new and new != out[k][1]:
+                stats["changed"] += 1
+                out[k] = (out[k][0], new)
         if res and res[0].state == "translated":
             out.append((ev, res[0].target))
+            prev = (len(out) - 1, mt, ctx_before) if mt else None
         else:
             out.append((ev, ""))  # 整句都是口頭禪，不翻
+            prev = None
     return out
 
 
@@ -121,6 +182,7 @@ def main() -> None:
     ap.add_argument("ids", nargs="*")
     ap.add_argument("--note", default="", help="這次改了什麼（寫進報告）")
     ap.add_argument("--set", action="append", default=[], help="臨時改設定，例：translate.model=qwen3:8b")
+    ap.add_argument("--warmup", type=float, default=0, help="長時間串流模式：案例前先接幾秒暖身錄音（只檢查案例那段）")
     args = ap.parse_args()
 
     cases = yaml.safe_load((HERE / "cases" / "cases.yaml").read_text(encoding="utf-8"))
@@ -130,25 +192,33 @@ def main() -> None:
     for kv in args.set:
         k, _, v = kv.partition("=")
         set_value(cfg, k, v)
-    gpath = cfg.translate.get("glossary")
-    glossary, corrections = load_glossary(gpath), load_corrections(gpath)
+    gpath, auto = cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")
+    glossary, corrections = load_glossary(gpath, auto), load_corrections(gpath, auto)
     engine = build_engine(cfg.asr)
-    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary))
+    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary, cfg.translate.get("auto_glossary")))
     translator = build_translator(cfg.translate, glossary)
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     lines = [f"# 回歸測試報告 {stamp}", "",
              f"- 辨識：{cfg.asr.get('engine', 'whisper')} / {cfg.asr['model']}",
              f"- 翻譯：{cfg.translate['model']}，依語言：{dict(cfg.translate.get('models') or {})}"]
     if args.note:
         lines.append(f"- 這次的修改：{args.note}")
+    warm = warmup_audio(args.warmup)
+    if warm.size:
+        lines.append(f"- 長時間串流模式：每個案例前先接 {warm.size / SR:.0f} 秒暖身錄音（只檢查案例那段）")
     lines.append("")
     summary, regressions, improved = [], 0, []
     for case in cases:
         t0 = time.perf_counter()
-        audio = load_audio(str(HERE / "cases" / case["audio"]))
+        audio, offset = with_warmup(load_audio(str(HERE / "cases" / case["audio"])), warm)
         finals = recognize(audio, cfg, engine, corrections)
         pairs = translate(finals, translator, cfg)
+        if offset:
+            # 只看案例那段（句子中點落在案例裡）；時間改回從案例開頭算
+            pairs = [(e, t) for e, t in pairs if (e.start + e.end) / 2 >= offset]
+            for e, _t in pairs:
+                e.start, e.end = e.start - offset, e.end - offset
         asr = "".join(e.source for e, _ in pairs)
         tgt = "".join(t for _, t in pairs)
         known = set(case.get("known_fail", []) or [])
@@ -175,6 +245,9 @@ def main() -> None:
     out = HERE / "reports" / f"{stamp}.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text("\n".join(lines), encoding="utf-8")
+    # 報告只留最新 60 份（數字已記在 experiments.md；不讓 reports 無限變大）
+    from live_translator.housekeeping import prune
+    prune(HERE / "reports", "20??????-*.md", keep=60)
     print(f"\n退步 {regressions} 項；報告：{out}")
     translator.unload()
     sys.exit(1 if regressions else 0)

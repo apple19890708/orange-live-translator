@@ -121,11 +121,59 @@ class WhisperEngine:
         text = clean_text("".join(texts))
         return "" if is_hallucination(text) else text
 
+    def transcribe_span(self, audio: np.ndarray, span: tuple[float, float], prompt: str | None = None,
+                        lang: str | None = None) -> str:
+        """延遲修正用：聽一段比較長的聲音（這句的前後都有），只取時間落在 span（秒）裡的字。"""
+        lang = lang or self.current_lang
+        audio = normalize_loudness(audio, self.cfg.get("normalize_dbfs"))
+        segments, _info = self.model.transcribe(
+            audio, language=lang, beam_size=int(self.cfg.get("beam_size", 5)), best_of=1,
+            temperature=list(self.cfg.get("temperatures", [0.0, 0.2, 0.4])),
+            compression_ratio_threshold=float(self.cfg.get("compression_ratio_threshold", 2.4)),
+            log_prob_threshold=float(self.cfg.get("log_prob_threshold", -1.0)),
+            repetition_penalty=float(self.cfg.get("repetition_penalty", 1.0)),
+            hotwords=self.hotwords.get(lang) or None, condition_on_previous_text=False,
+            initial_prompt=prompt or None, vad_filter=False, word_timestamps=True,
+            no_speech_threshold=0.6,
+        )
+        words = []
+        for s in segments:
+            if s.no_speech_prob > 0.6 and s.avg_logprob < -1.0:
+                continue
+            if s.compression_ratio > 2.6:
+                continue
+            for w in s.words or []:
+                # 邊界多抓一點（字的時間常偏移），多抓到的前後句的字由 merge_revision 修掉
+                if span[0] - 0.4 <= (w.start + w.end) / 2 <= span[1] + 0.4:
+                    words.append(w.word)
+        text = clean_text("".join(words))
+        return "" if is_hallucination(text) else text
+
+
+def merge_revision(orig: str, new: str, min_ratio: float = 0.5) -> str:
+    """延遲修正：句子開頭、結尾照原本的，只換中間不一樣的地方。
+    重聽是靠字的時間挑出這句的字，邊界常常少一兩個字或多抓到前後句的字（E113 第一版：公告 6.9% → 10.0%）；
+    兩份差太多（相似度 < min_ratio）就當作對錯位置，維持原本的。"""
+    import difflib
+
+    if not orig or not new:
+        return orig
+    sm = difflib.SequenceMatcher(None, orig, new, autojunk=False)
+    if sm.ratio() < min_ratio:
+        return orig
+    blocks = [b for b in sm.get_matching_blocks() if b.size]
+    if not blocks:
+        return orig
+    a0, b0 = blocks[0].a, blocks[0].b
+    a1, b1 = blocks[-1].a + blocks[-1].size, blocks[-1].b + blocks[-1].size
+    return orig[:a0] + new[b0:b1] + orig[a1:]
+
 
 ENGINES = {
     "whisper": "Whisper large-v3",
     "anime": "anime-whisper（動畫腔）",
     "reazon": "ReazonSpeech",
+    "cohere": "Cohere Transcribe（測試中）",
 }
 
 
@@ -144,8 +192,13 @@ def normalize_loudness(audio: np.ndarray, target_dbfs, max_gain_db: float = 20.0
 
 
 def build_engine(cfg):
-    """asr.engine: whisper（預設）、anime（anime-whisper，動畫配音腔）、reazon（ReazonSpeech）。"""
+    """asr.engine: whisper（預設）、anime（anime-whisper，動畫配音腔）、reazon（ReazonSpeech）、
+    cohere（Cohere Transcribe，需 CUDA 版 PyTorch）。"""
     kind = str(cfg.get("engine", "whisper")).lower()
+    if kind == "cohere":
+        from .cohere import CohereEngine
+
+        return CohereEngine(cfg)
     if kind == "reazon":
         from .reazon import ReazonEngine
 
@@ -238,6 +291,15 @@ class StreamingRecognizer:
         self.sparse_min_s = float(cfg.get("sparse_min_s", 5.0))
         self.sparse_cps = float(cfg.get("sparse_chars_per_s", 3.0))
         self._prev: dict | None = None
+        # 延遲修正：一句定稿、字幕照常先出；等這句後面再聽 revise_after_s 秒，連同前面 revise_before_s 秒
+        # 的聲音重聽一次，只取這句時間內的字。不一樣就送出 "revise"（同一個 id 換成新的原文，重新翻譯）。
+        # E103：多聽後面 5 秒，即時聽錯的詞 9 次對 4 次 → 6 次。0＝關閉
+        self.revise_after = float(cfg.get("revise_after_s", 0) or 0)
+        self.revise_before = float(cfg.get("revise_before_s", 10))
+        self._ring: deque[tuple[float, np.ndarray]] = deque()   # 最近的聲音：(開始秒數, 聲音)
+        self._revs: deque[dict] = deque()                         # 等著重聽的句子
+        self.revise_checks = 0
+        self.revised_count = 0
 
     def alloc_id(self) -> int:
         """給其他來源的字幕（例：依影片時間重播的快取字幕）一個和辨識結果同順序的 id。只能在 on_tick 裡呼叫。"""
@@ -259,6 +321,44 @@ class StreamingRecognizer:
                 break
             text = s + text
         return (self.prompt_seed + text) if self.prompt_seed else text
+
+    # ---- 延遲修正 ----
+    def _keep_audio(self, t0: float, chunk: np.ndarray) -> None:
+        if self.revise_after <= 0:
+            return
+        self._ring.append((t0, chunk))
+        keep = self.revise_before + self.max_utt + self.revise_after + 3
+        while self._ring and self._ring[0][0] + self._ring[0][1].size / SAMPLE_RATE < self.stream_time - keep:
+            self._ring.popleft()
+
+    def _revise_due(self, flush: bool = False) -> None:
+        """後面的聲音已經聽夠（或 flush：聲音停了）的句子，重聽一次。"""
+        while self._revs and (flush or self.stream_time >= self._revs[0]["end"] + self.revise_after):
+            self._revise(self._revs.popleft())
+
+    def _revise(self, rv: dict) -> None:
+        if not self._ring or not hasattr(self.engine, "transcribe_span"):
+            return
+        base = self._ring[0][0]
+        t1 = min(rv["end"] + self.revise_after, self.stream_time)
+        t0 = max(rv["start"] - self.revise_before, base, t1 - 28.0)   # Whisper 一次最多聽 30 秒
+        if t0 > rv["start"] + 0.05:
+            return
+        audio = np.concatenate([c for _, c in self._ring])
+        a = audio[int((t0 - base) * SAMPLE_RATE):int((t1 - base) * SAMPLE_RATE)]
+        lead = rv["start"] - t0
+        self.revise_checks += 1
+        try:
+            text = self.engine.transcribe_span(a, (lead, lead + rv["end"] - rv["start"]), rv["prompt"], rv["lang"])
+        except Exception as e:   # noqa: BLE001  重聽失敗就維持原本的字幕
+            print(f"[asr] 延遲修正失敗：{e!r}")
+            return
+        text = merge_revision(rv["text"], text)
+        if not text or text == rv["text"]:
+            return
+        self.revised_count += 1
+        # 前文提示不換成修正後的字：換了之後後面的句子反而變差（E113：公告原文 6.9% → 8.1%）
+        self.on_event(SubtitleEvent(rv["id"], "revise", text, start=rv["start"], end=rv["end"], lang=rv["lang"]))
 
     # ---- 執行緒控制 ----
     def start(self) -> None:
@@ -340,6 +440,9 @@ class StreamingRecognizer:
                     self._prev = {"id": eid, "audio": audio, "start": start_t, "end": end_t,
                                   "lang": lang, "text": text}
                     self.on_event(SubtitleEvent(eid, "final", text, start=start_t, end=end_t, lang=lang))
+                    if self.revise_after > 0:
+                        self._revs.append({"id": eid, "start": start_t, "end": end_t, "text": text,
+                                           "prompt": prompt, "lang": lang})
                 else:
                     if p and start_t == p["start"]:  # 合併重聽失敗：原本那句放回去
                         self._recent.append(p["text"])
@@ -367,6 +470,8 @@ class StreamingRecognizer:
                 if in_speech and time.monotonic() - last_audio_wall >= self.min_silence:
                     silence = max(silence, self.min_silence)
                     finalize()
+                if self._revs and not in_speech and time.monotonic() - last_audio_wall >= 1.0:
+                    self._revise_due(flush=True)   # 聲音停了（暫停播放）：用現有的聲音重聽
                 continue
             last_audio_wall = time.monotonic()
             if self.recorder is not None:
@@ -377,13 +482,18 @@ class StreamingRecognizer:
             if self.paused.is_set():
                 if in_speech:
                     finalize()
+                self._revs.clear()   # 暫停後聲音不連續，不做延遲修正
+                self._ring.clear()
                 self.stream_time += chunk.size / SAMPLE_RATE
                 self._tick()
                 continue
 
             dur = chunk.size / SAMPLE_RATE
+            self._keep_audio(self.stream_time, chunk)
             self.stream_time += dur
             self._tick()
+            if self._revs:
+                self._revise_due()
             p = self.vad.feed(chunk)
 
             if not in_speech:

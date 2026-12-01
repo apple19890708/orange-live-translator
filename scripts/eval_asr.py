@@ -20,7 +20,7 @@ import numpy as np  # noqa: E402
 
 from live_translator.asr.streamer import StreamingRecognizer, build_engine  # noqa: E402
 from live_translator.audio.file_source import load_audio  # noqa: E402
-from live_translator.config import load_config, load_glossary  # noqa: E402
+from live_translator.config import glossary_hotwords, load_config, load_glossary  # noqa: E402
 
 SR = 16000
 _FILLERS = re.compile(r"(えーっと|えーと|えっと|えー|あのー|あの|ええ|うーん|んー|はーい|はい)")
@@ -92,7 +92,8 @@ def parse_value(v: str):
     return {"true": True, "false": False}.get(v.lower(), v)
 
 
-def run(audio: np.ndarray, acfg: dict, glossary: dict, engine_cache: dict) -> tuple[str, list[str], float]:
+def run(audio: np.ndarray, acfg: dict, glossary: dict, engine_cache: dict,
+        auto_glossary=None) -> tuple[str, list[str], float]:
     key = (acfg.get("engine", "whisper"), acfg["model"], acfg.get("compute_type"))
     if key not in engine_cache:
         engine_cache.clear()
@@ -102,8 +103,9 @@ def run(audio: np.ndarray, acfg: dict, glossary: dict, engine_cache: dict) -> tu
     eng.language = "ja"
     eng.current_lang = "ja"
     eng.hotwords = {k: " ".join(v) for k, v in (acfg.get("hotwords") or {}).items() if v}
-    if acfg.get("glossary_hotwords", True):
-        eng.add_hotwords("ja", [k for k in glossary if any(ord(c) > 0x3000 for c in k)])
+    # 和程式一樣用 glossary_hotwords()：自動詞彙表的 translate_terms 只給翻譯用、不當提示詞（E79）。
+    # 12-01 以前這裡把詞彙表全部當提示詞（含 60 多個成員名字），公告 CER 量成 8.3%（實際 6.9%），見 E112
+    eng.add_hotwords("ja", glossary_hotwords(acfg, glossary, auto_glossary))
     q: "queue.Queue[np.ndarray]" = queue.Queue()
     finals_by_id: dict[int, str] = {}
     lags: list[float] = []
@@ -113,6 +115,8 @@ def run(audio: np.ndarray, acfg: dict, glossary: dict, engine_cache: dict) -> tu
             finals_by_id[ev.id] = ev.source
             # 延遲：這句結束後，又聽了幾秒的聲音才定稿（不含辨識計算時間）
             lags.append(r.stream_time - ev.end)
+        elif ev.state == "revise" and ev.id in finals_by_id:   # 延遲修正（asr.revise_after_s）
+            finals_by_id[ev.id] = ev.source
         elif ev.state == "retract":  # 被合併到下一句的句子不算
             finals_by_id.pop(ev.id, None)
 
@@ -134,7 +138,8 @@ def run(audio: np.ndarray, acfg: dict, glossary: dict, engine_cache: dict) -> tu
     lags.sort()
     if lags:
         print(f"   （句號切 {getattr(r, 'sentence_cuts', 0)}/{getattr(r, 'sentence_checks', 0)}；合併重聽 {getattr(r, 'merged_count', 0)} 次；定稿延遲 中位數 {lags[len(lags) // 2]:.1f}s、"
-              f"90% {lags[int(len(lags) * 0.9)]:.1f}s、最慢 {lags[-1]:.1f}s）")
+              f"90% {lags[int(len(lags) * 0.9)]:.1f}s、最慢 {lags[-1]:.1f}s；"
+              f"延遲修正 換掉 {r.revised_count}/{r.revise_checks} 句）")
     return "".join(finals), finals, time.perf_counter() - t0
 
 
@@ -147,7 +152,7 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_config()
-    glossary = load_glossary(cfg.translate.get("glossary"))
+    glossary = load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
     audio = load_audio(args.audio)
     ref = Path(args.ref).read_text(encoding="utf-8")
     variants = args.set or [""]
@@ -158,7 +163,7 @@ def main() -> None:
         for kv in split_settings(v):
             k, _, val = kv.partition("=")
             acfg[k.strip()] = parse_value(val.strip())
-        hyp, finals, secs = run(audio, acfg, glossary, cache)
+        hyp, finals, secs = run(audio, acfg, glossary, cache, cfg.translate.get("auto_glossary"))
         print(f"[{v or '目前設定'}] CER {cer(hyp, ref) * 100:.1f}%  句數 {len(finals)}  耗時 {secs:.0f}s", flush=True)
         if args.show:
             for f in finals:

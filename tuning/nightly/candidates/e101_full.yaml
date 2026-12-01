@@ -1,0 +1,29 @@
+# 自動詞彙表：由夜間優化任務維護（tuning/nightly/RUNBOOK.md）。
+# 格式和 glossary.yaml 相同，另外多一段 translate_terms。每個詞都要量測過關（對照組不變差、回歸案例不退步）才會加進來，
+# 並在 tuning/experiments.md 記下編號。和使用者的 glossary.yaml 合併時，同一個詞以 glossary.yaml 為準。
+# 不想用：config.yaml 的 translate.auto_glossary 設成 false。
+# translate_terms：只給翻譯用，不當辨識提示詞（一般詞彙當提示詞會讓其他段落聽錯，E77）
+terms: {}
+translate_terms:
+  # E79（11-26，I17）：使用者 11-25 觀看 DN5NiVMGgL0 的錯誤
+  レーベル: 唱片公司
+  身バレ: 身分曝光
+  通訳: 口譯
+  ぎっくり腰: 閃到腰
+  # E82（11-26，I17）：工作人員，使用者說寫法隨便 → 固定成「尤妮」
+  ユニちゃん: 尤妮
+  # E84b（11-26，I18）：雜誌 B-PASS，原本音譯成「嗶啪斯」；使用者：知道是英文就保留英文
+  ビーパス: B-PASS
+  # E86（11-27，I23）：遊戲名，聽成「スマブラー」時譯成「智慧摔跤手」
+  スマブラ: 明星大亂鬥
+  # E101（11-28，使用者確認保留英文）：katakana_terms.py 從直播字幕找到的音譯詞
+  ジオゲッサー: GeoGuessr
+  バックステージパス: B-PASS
+  ユニバーチャル: UniVirtual
+corrections:
+  # E79（11-26，I17）
+  ぎっこり腰: ぎっくり腰
+  ぎっこりが: ぎっくりが
+  つおやくさん: 通訳さん
+  ミバルの心配: 身バレの心配
+  白玉ウタノ: 白玖ウタノ

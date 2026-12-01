@@ -62,7 +62,7 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_config()
-    glossary = load_glossary(cfg.translate.get("glossary"))
+    glossary = load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
     lines = (read_sources(Path(args.srt), args.n) if args.srt else []) + list(BENCH_LINES)
 
     results = {}

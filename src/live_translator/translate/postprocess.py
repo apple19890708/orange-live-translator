@@ -34,7 +34,8 @@ def to_traditional(text: str, conf: str | None) -> str:
 
 
 # OpenCC s2twp 的台灣用語轉換偶爾轉錯，轉完再修正
-_TW_FIXES = {"釋出會": "發表會", "釋出了新": "發表了新"}
+# 「大乱斗的」會被斷詞成「斗的」而轉成「大亂斗的」（11-27，I23 スマブラ→明星大亂鬥）
+_TW_FIXES = {"釋出會": "發表會", "釋出了新": "發表了新", "大亂斗": "大亂鬥"}
 
 
 # OpenCC 有時把副詞「只」轉成量詞「隻」（只有→隻有）。前面是數字、這、那、每時是真的量詞，不動。
@@ -51,6 +52,8 @@ def fix_tw_terms(text: str) -> str:
     text = _GAN_RE.sub("干", text)
     # 台灣字幕慣用「台」（台北、台上、台灣），OpenCC 會轉成正式寫法「臺」
     text = text.replace("臺", "台")
+    # 語助詞照台灣寫法：「哦」→「喔」、「誒」→「欸」（E106：四組人工字幕「哦」每千字 0～0.1、「喔」1.2～11.9）
+    text = text.replace("哦", "喔").replace("誒", "欸")
     return _ZHI_RE.sub("只", text)
 
 

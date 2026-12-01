@@ -35,6 +35,10 @@ class HyMTTranslator(OllamaTranslator):
         if g:
             parts.append("参考下面的翻译：\n" + "\n".join(f"{k} 翻译成 {to_traditional(v, 't2s')}" for k, v in g.items()))
         src = text.replace("\n", " ")
+        # translate.hymt_context：最多帶幾句前文（沒設＝全部）；測「前文外洩」能不能從根本減少（E91）
+        n = self.cfg.get("hymt_context")
+        if n is not None:
+            context = list(context)[-int(n):] if int(n) > 0 else []
         if context:
             bg = "\n".join(s for s, _t in context if s)
             parts.append(f"【背景信息】\n{bg}\n\n请结合背景信息将以下文本翻译为{TARGET}，"
@@ -62,11 +66,9 @@ class HyMTTranslator(OllamaTranslator):
             body["prompt"] = f"{RAW_BOS}{RAW_USER}{user}{RAW_ASSISTANT}"
             body["raw"] = True
             body["options"]["stop"] = list(RAW_STOPS)
-            r = self.client.post(f"{self.base_url}/api/generate", json=body)
-            r.raise_for_status()
+            r = self.post(f"{self.base_url}/api/generate", body)
             return r.json()["response"]
-        r = self.client.post(f"{self.base_url}/api/chat", json=body)
-        r.raise_for_status()
+        r = self.post(f"{self.base_url}/api/chat", body)
         return r.json()["message"]["content"]
 
     def _raw(self) -> bool:

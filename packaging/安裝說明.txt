@@ -1,0 +1,37 @@
+Orange Live Translate — 本機即時日文／英文翻中字幕
+=====================================================
+
+在自己的顯示卡上把網頁影片（YouTube、直播等）的聲音即時翻成台灣繁體中文字幕。
+聲音不會上傳到任何地方，也不用付費。
+
+【需要】
+- Windows 10／11
+- NVIDIA 顯示卡，建議 12GB 以上顯示記憶體（約需 6～8GB；日英都用時約 8～10GB）
+- 硬碟空間約 15GB（程式套件 2～3GB、翻譯模型約 6GB、辨識模型約 3GB）
+- Google Chrome
+
+【安裝】
+1. 把整個資料夾解壓縮到固定的位置（例如 D:\OrangeLiveTranslate），路徑最好不要有空格。
+2. 雙擊「安裝.bat」，照畫面指示做。
+   - 沒有 Python 3.12、Ollama 時，會問你要不要自動安裝。
+   - 會下載翻譯模型與語音辨識模型，共約 9GB，第一次要等一段時間。
+   - 中途失敗可以直接再執行一次，做過的步驟會跳過。
+3. 最後照畫面說明安裝 Chrome 擴充功能（只要做一次）。
+
+【使用】
+1. 雙擊桌面的「Orange Live Translate」開啟（再雙擊一次就關閉）。
+2. 在影片分頁按 Chrome 工具列的擴充功能圖示 →「開始」。
+3. 字幕會出現在影片上。
+
+【自訂】
+- 設定：把 config.example.yaml 裡想改的項目寫進 config.yaml（自己建立），其他沿用預設。
+- 詞彙表：把 glossary.example.yaml 複製成 glossary.yaml，加入常看的主播、粉絲名稱等。
+- 更新程式時，config.yaml、glossary.yaml 不會被覆蓋。
+
+【解除安裝】
+刪除整個資料夾和桌面捷徑。Ollama 和它的模型可從「新增或移除程式」移除；
+Whisper 模型在 %USERPROFILE%\.cache\huggingface。
+
+【模型授權】
+- 日文翻譯 Sakura-GalTransl-7B（SakuraLLM）、英文翻譯 Hy-MT2（騰訊）、語音辨識 Whisper（OpenAI）
+  皆由安裝程式從原作者的官方來源下載，各自有授權條款；Sakura 不可用於商業用途。

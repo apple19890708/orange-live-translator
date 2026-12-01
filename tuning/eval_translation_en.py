@@ -33,7 +33,7 @@ def main() -> None:
     for kv in args.set:
         k, _, v = kv.partition("=")
         set_value(cfg, k, v)
-    translator = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary")))
+    translator = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")))
     scores = []
     t0 = time.time()
     n = 0

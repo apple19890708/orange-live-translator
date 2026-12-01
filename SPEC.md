@@ -65,7 +65,7 @@
 | 語音辨識（實驗） | sherpa-onnx | 2.0.3，ReazonSpeech k2-v2 | 日文專有名詞較準，但會漏句；預設不用 |
 | 翻譯（日文） | Ollama | **Sakura-GalTransl-7B v3.7**（IQ4_XS，4.3GB） | 日翻中專用 |
 | 翻譯（英文、日英夾雜） | Ollama | 騰訊 **Hy-MT2-1.8B**（官方 Q8_0 GGUF，顯示記憶體 2.1GB，`hymt.py` 用 raw 模式） | 翻譯專用；英文 chrF 36.7，和 qwen3:8b（36.5，5.2GB）持平但省 3GB（E66） |
-| 翻譯（可切換） | Ollama | 騰訊 **Hy-MT2-7B**（Q4_K_M，4.6GB，`hymt.py`） | 翻譯專用；實測 chrF 24.0～24.4，低於 Sakura（E45），預設不用 |
+| 翻譯（可切換） | Ollama | 騰訊 **Hy-MT2-7B**（Q4_K_M，4.6GB，`hymt.py`） | 翻譯專用；實測 chrF 24.0～24.4，低於 Sakura（E45），預設不用；**模型已於 11-26 刪除**（和比對用的 LiveTranslate 一起），要用需重新下載 |
 | 翻譯（備選） | OpenAI 相容 API | 任意 | 可改用 OpenRouter 等雲端 |
 | 簡轉繁 | OpenCC（`s2twp`）＋自訂修正 | opencc-python-reimplemented 0.1.7 | 台灣正體與用語 |
 | 字幕檔 | yt-dlp（json3） | 2026.10 | 抓 YouTube 官方／自動字幕 |
@@ -138,7 +138,7 @@
 ### 5.5 輸出
 
 - **浮動字幕視窗**（`overlay/window.py`）：置頂半透明；滾輪往回看、雙擊開完整紀錄；右鍵選單切換語言、辨識模型、暫停、滑鼠穿透。
-- **YouTube 疊字幕**（`extension/content.js`）：即時聽譯結果或整份字幕翻譯。
+- **YouTube 疊字幕**（`extension/content.js`）：只顯示整份字幕翻譯；即時聽譯進行中（狀態 `capturing`，或來源不是分頁）就隱藏，避免和浮動視窗重複。
 - **SRT 紀錄**（`logs/live-時間.srt`）：雙語，最後 3 句確定不再變才寫入。
 - **錄音**（`logs/live-時間.pcm`，16kHz/16bit/單聲道）：與 SRT 同名、時間軸一致，保留最近 3 場。
 
@@ -184,10 +184,10 @@
 |---|---|
 | `background.js` | 與本機服務的 WebSocket、分頁擷取控制、快捷鍵 |
 | `offscreen.js` + `pcm-worklet.js` | 取得分頁聲音，照常播放，同時轉 16kHz 送出 |
-| `content.js` | 在 YouTube 播放器上畫字幕；聽譯中回報影片播放時間（`media_time`），拉時間軸時清掉舊字幕 |
-| `popup.*` | 聽譯按鈕、語言、模式、字級 |
+| `content.js` | 在 YouTube 播放器上畫影片字幕的翻譯（聽譯進行中隱藏）；聽譯中回報影片播放時間（`media_time`） |
+| `popup.*` | 聽譯按鈕、語言、影片字幕開關、字級 |
 
-快捷鍵：`Alt+Shift+L` 聽譯目前分頁、`Alt+T` 開關字幕。
+快捷鍵：`Alt+Shift+L` 聽譯目前分頁、`Alt+T` 開關影片上的字幕翻譯。
 
 ### 7.4 開關程式（`launcher/launcher.py` → `OrangeLiveTranslate.exe`）
 

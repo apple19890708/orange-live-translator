@@ -30,6 +30,8 @@ async function connect() {
   ws.onopen = async () => {
     connected = true;
     retryMs = 1000;
+    // 告訴本機服務擴充功能的版本：舊版（Chrome 沒重新載入）會被提醒
+    send({ type: "hello", version: chrome.runtime.getManifest().version });
     // 本機服務重開後，套用上次在 popup 選的語言
     const { lang } = await chrome.storage.local.get("lang");
     if (lang) send({ type: "set_language", lang });

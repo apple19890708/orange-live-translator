@@ -25,7 +25,10 @@ function openSocket(url, title) {
     const s = new WebSocket(url);
     s.binaryType = "arraybuffer";
     s.onopen = () => {
-      s.send(JSON.stringify({ type: "capture", on: true, title }));
+      // 帶上版本：本機服務靠它判斷擴充功能是不是舊版（這條連線不會送 hello）
+      let version = "";
+      try { version = chrome.runtime.getManifest().version; } catch (_) {}
+      s.send(JSON.stringify({ type: "capture", on: true, title, version }));
       resolve(s);
     };
     s.onerror = () => reject(new Error("連不到本機服務，請先執行 run.bat"));

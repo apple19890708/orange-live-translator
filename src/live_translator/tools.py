@@ -62,7 +62,7 @@ def cmd_check(args) -> None:
     try:
         from .translate import build_translator
 
-        tr = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary")))
+        tr = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")))
         t0 = time.perf_counter()
         tr.translate("こんにちは")
         print(f"暖機 {time.perf_counter() - t0:.2f}s")
@@ -81,7 +81,7 @@ def cmd_bench(args) -> None:
     from .translate import build_translator
 
     cfg = load_config(args.config)
-    glossary = load_glossary(cfg.translate.get("glossary"))
+    glossary = load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
     models = args.models or [cfg.translate["model"]]
     for m in models:
         tcfg = dict(cfg.translate)
@@ -111,7 +111,7 @@ def cmd_subs(args) -> None:
     from .translate import build_translator
 
     cfg = load_config(args.config)
-    tr = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary")))
+    tr = build_translator(cfg.translate, load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")))
     vid = video_id_of(args.url)
     t0 = time.perf_counter()
 

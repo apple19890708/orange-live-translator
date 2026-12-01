@@ -25,6 +25,7 @@ _ZH_FILLER = re.compile(
     r"(?:[——…～~，、\s]+|(?=[。！？])|$)"
 )
 _DASH = re.compile(r"—+|─+|－{2,}")
+_EMPH_DASH = re.compile(r"(?<=[超好很太真最非特巨])(?:—+|─+|－{2,}|～+|~+)(?=[一-鿿])")
 
 
 def strip_ja_fillers(text: str) -> str:
@@ -52,8 +53,11 @@ def strip_zh_fillers(text: str) -> str:
         if new == out:
             break
         out = new
+    # 拉長音的強調（めーちゃくちゃ → 超——級）：程度副詞後面的破折號直接拿掉，換成逗號會變成「我超，級大獲全勝了」（I23）
+    out = _EMPH_DASH.sub("", out)
     out = _DASH.sub("，", out)
     out = re.sub(r"，\s*([，。！？…])", r"\1", out)   # 「，。」→「。」
     out = re.sub(r"[，、]{2,}", "，", out)
+    out = re.sub(r"。{2,}", "。", out)   # 句尾的「嗯。」拿掉後剩下「吧。。」（I23）
     out = re.sub(r"，+$", "", out.strip())
     return out.lstrip("，、。 ").strip()

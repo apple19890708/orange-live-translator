@@ -11,6 +11,12 @@ class Cue:
     end: float
     source: str
     target: str = ""
+    # 已經翻過、但譯文是空的（只有「。」「あの」這類標點、語助詞）：不用再翻（11-26：這種句子一直被當成沒翻好）
+    skip: bool = False
+
+    @property
+    def done(self) -> bool:
+        return bool(self.target) or self.skip
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -37,6 +43,16 @@ def parse_json3(data: str | bytes | dict) -> list[Cue]:
     return [c for c in cues if c.end > c.start]
 
 
+_DIGITS = "0123456789０１２３４５６７８９"
+
+
+def join_text(a: str, b: str, sep: str = "") -> str:
+    """接兩段字幕。數字接數字時中間加「、」（11-29 使用者：「10[鼻息]」＋「13万」接成「1013万」，翻成「1013萬次」）。"""
+    if not sep and a and b and a[-1] in _DIGITS and b[0] in _DIGITS:
+        sep = "、"
+    return f"{a}{sep}{b}"
+
+
 def merge_short(cues: list[Cue], min_dur: float = 1.2, max_chars: int = 40, sep: str = "") -> list[Cue]:
     """把太短、太碎的自動字幕合併，減少翻譯時斷句不完整。"""
     out: list[Cue] = []
@@ -45,7 +61,7 @@ def merge_short(cues: list[Cue], min_dur: float = 1.2, max_chars: int = 40, sep:
             p = out[-1]
             gap = c.start - p.end
             if (p.end - p.start < min_dur) and gap < 0.3 and len(p.source) + len(c.source) <= max_chars:
-                p.source = f"{p.source}{sep}{c.source}"
+                p.source = join_text(p.source, c.source, sep)
                 p.end = c.end
                 continue
         out.append(Cue(c.start, c.end, c.source, c.target))

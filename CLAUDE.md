@@ -39,8 +39,9 @@
 4. 部分原始檔是 CRLF 換行。用腳本批次改檔時，字串裡不要寫 `\\n` 這類跳脫（曾經變成真的換行而產生語法錯誤）；改完用 `ast.parse` 檢查語法。
 5. 辨識引擎都要實作同一組介面：`transcribe()`、`detect()`、`set_language()`、`add_hotwords()`、`close()`，並在 `asr/streamer.py` 的 `build_engine()`、`ENGINES` 註冊。
 6. 翻譯呼叫一定要有輸出長度上限與逾時，不能讓一個請求卡住整條字幕。
-7. 新的事件狀態要同時處理：浮動視窗、擴充功能 `content.js`、`srt_log.py`、翻譯 `worker.py`。
+7. 新的事件狀態要同時處理：浮動視窗、`srt_log.py`、翻譯 `worker.py`。
 8. 設定的新欄位加在 `config.example.yaml` 並附中文說明；使用者的 `config.yaml`、`glossary.yaml` 不要覆蓋。
+9. **不能有越來越大的檔案。**任何會持續產生或累積的檔案（紀錄、快取、錄音、報告、暫存、第三方程式的紀錄，例如 Ollama 的 `server.log`）都要有數量或大小上限並自動清理，統一用 `housekeeping.py` 的 `prune()`，上限寫進 `config.example.yaml`。新功能、測試和量測工具都一樣；發現沒有上限的就補上並告訴使用者（11-26 使用者要求：Ollama 紀錄 3 天長到 3.6GB）。
 
 ## 5. 安裝與下載
 

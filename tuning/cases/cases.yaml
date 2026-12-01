@@ -55,7 +55,10 @@
   title: 同一句（いっぱい聴いてくれてありがとう!）連續出現：Sakura 把前文和提示詞整段吐出來；ジューツー老師殘留假名
   issue: I15
   audio: audio/c06_repeat_leak.pcm
-  asr_contains: [聴いてくれてありがとう]
+  # 11-25 起預設改成連續偵測（E70，使用者決定）：這句會聽成「聞いてくれたありがと」（聴／聞是寫法差異、て→た 是已知小錯，譯文一樣是「謝謝」）。
+  # 本案例主要測翻譯外洩（下面兩行），辨識只確認這句有出現，所以接受這個已知寫法。
+  # 11-26 起預設加上「大聲不算停頓」（E72，使用者決定）：這句會切成「聞いてくれてありが」＋「…ありがとー」，同樣接受。
+  asr_contains: [聴いてくれてありがとう|聞いてくれたありがと|聞いてくれてありが]
   tgt_contains: [謝謝]
   tgt_not_contains: [術語表, 簡體, 歷史劇情, src->dst, ジュー]
 
@@ -65,3 +68,62 @@
   audio: audio/c07_masu_fragment.pcm
   tgt_contains: [亞馬遜|Amazon]   # 單獨剪出來時整句完整，辨識成「Amazon」；直播中是從句子中間切開才出現「ますー」碎片
   tgt_not_contains: [masu, Masu]
+
+- id: C08
+  title: 主播名字「ウタノ」被音譯成「烏塔諾」（詞彙表寫 ウタノ→ウタノ 也擋不住）
+  issue: I17
+  audio: audio/c08_utano_name.pcm
+  tgt_contains: [ウタノ]
+  tgt_not_contains: [烏塔諾, 烏塔]
+
+- id: C09
+  title: 「身バレの心配が1ミリもなかった」聽成「ミバル」，譯成「不擔心米巴魯」（精聽有聽對）
+  issue: I17
+  audio: audio/c09_mibare.pcm
+  asr_contains: [身バレ]
+  tgt_not_contains: [米巴魯]
+
+- id: C10
+  title: 「ぎっくり腰」聽成「ぎっこり腰」，譯成「硬邦邦的腰」（精聽也聽錯）
+  issue: I17
+  audio: audio/c10_gikkuri.pcm
+  asr_contains: [ぎっくり]
+  tgt_contains: [閃到腰|閃了腰|扭到腰|扭傷]
+  tgt_not_contains: [硬邦邦]
+
+- id: C11
+  title: 「通訳さん」聽成「つおやくさん」，譯成人名「椿洋」（精聽有聽對）
+  issue: I17
+  audio: audio/c11_tsuyaku.pcm
+  asr_contains: [通訳]
+  tgt_contains: [口譯|翻譯]
+  tgt_not_contains: [椿洋]
+
+- id: C12
+  title: 想不起「フットレスト」時說「足のフット…フットなに?」，聽成「足の沸騰」，譯成「腳在沸騰」（精聽有聽對）
+  issue: I17
+  audio: audio/c12_foot.pcm
+  asr_not_contains: [沸騰]
+  tgt_not_contains: [沸騰]
+  known_fail: [asr_not_contains:沸騰, tgt_not_contains:沸騰]
+
+- id: C13
+  title: 「みんなみんな耳!」（大家注意耳朵）譯成「大家都是耳朵啊」
+  issue: I17
+  audio: audio/c13_mimi.pcm
+  tgt_not_contains: [都是耳朵]
+  known_fail: [tgt_not_contains:都是耳朵]
+
+- id: C14
+  title: 雜誌「ビーパス」（B-PASS）音譯成「嗶啪斯」；英文外來語的專有名詞要保留英文（11-26 使用者回報）
+  issue: I18
+  audio: audio/c14_bpass.pcm
+  tgt_contains: [B-PASS|B PASS|BPASS|B-Pass|B Pass]
+  tgt_not_contains: [嗶啪斯]
+
+- id: C15
+  title: 「スマブラーをつけて…負けるぞってやったらさ。うん。」譯成「戴上智慧摔跤手…輸掉吧。。」、「めーちゃくちゃ勝っちゃった」譯成「我超，級大獲全勝了」（11-26 使用者回報）
+  issue: I23
+  audio: audio/c15_smabura.pcm
+  # E86（11-27）：自動詞彙表加 スマブラ→明星大亂鬥 後改成正式檢查；「大亂斗」是 OpenCC 轉錯（已加修正表）
+  tgt_not_contains: [。。, 超，級, 智慧摔跤, 大亂斗]

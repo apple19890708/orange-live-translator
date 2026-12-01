@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "src"))
 
-from run_cases import recognize, translate  # noqa: E402
+from run_cases import LOOKAHEAD_STATS, recognize, translate  # noqa: E402
 
 from live_translator.asr.streamer import build_engine  # noqa: E402
 from live_translator.audio.file_source import load_audio  # noqa: E402
@@ -31,6 +31,11 @@ from live_translator.translate.postprocess import to_traditional  # noqa: E402
 
 BENCH = HERE / "benchmark" / "mae"
 HELDOUT = HERE / "benchmark" / "heldout"   # 對照組：沒調校過的主播，只驗證不調校
+ZH_OCR = HERE / "benchmark" / "zh_ocr"     # 中文剪輯燒錄字幕 OCR（錯字多，只做相對比較；ocr_ref/make_zh_ref.py）
+# 中文剪輯的訓練資料（微調已停，11-29 起當「名字多的檢查組」；和 zh_ocr 分開報告，不能合併）
+TRAIN_ZH = HERE / "train_data" / "zh"
+_TP = HERE / "benchmark" / "stream_titles.json"
+TITLES = json.loads(_TP.read_text(encoding="utf-8")) if _TP.exists() else {}
 _DROP = re.compile(r"[\s，。！？、…～~「」『』《》（）()!?,.\-—:：;；\"'“”‘’]")
 
 
@@ -59,6 +64,27 @@ def chrf(hyp: str, ref: str, n: int = 4, beta: float = 2.0) -> float:
     return 100 * (1 + beta ** 2) * p * r / (beta ** 2 * p + r)
 
 
+def bench_title(audio_path) -> str:
+    """基準影片的「分頁標題」：先用原始直播標題（stream_titles.json），沒有就用影片本身的標題（meta.json）。"""
+    p = Path(audio_path)
+    vid = p.name.split(".")[0]
+    if TITLES.get(vid):
+        return TITLES[vid]
+    m = p.with_name(f"{vid}.meta.json")
+    if m.exists():
+        return json.loads(m.read_text(encoding="utf-8")).get("title", "")
+    return ""
+
+
+def title_hw_for(cfg):
+    """asr.title_hotwords 開啟時，回傳依標題換成員名字提示詞的物件（E105）；關閉時 None。"""
+    if not cfg.asr.get("title_hotwords", False):
+        return None
+    from live_translator.asr.title_names import TitleHotwords, load_members
+
+    return TitleHotwords(load_members(cfg.translate.get("auto_glossary")))
+
+
 def set_value(cfg: dict, dotted: str, value: str) -> None:
     keys = dotted.split(".")
     d = cfg
@@ -74,46 +100,58 @@ def set_value(cfg: dict, dotted: str, value: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ids", nargs="*")
-    ap.add_argument("--group", choices=["all", "mae", "heldout"], default="all",
-                    help="mae＝調校組（鈐 Mae 4 部）、heldout＝對照組（沒調校過的主播）")
+    ap.add_argument("--group", choices=["all", "mae", "heldout", "zh_ocr", "train_zh"], default="all",
+                    help="mae＝調校組（鈐 Mae 4 部）、heldout＝對照組（沒調校過的主播）、zh_ocr＝中文剪輯 OCR 組、train_zh＝中文剪輯訓練資料（成員名字多）；all 不含後兩組")
     ap.add_argument("--set", action="append", default=[], help="例：translate.models.ja=qwen3:8b")
     ap.add_argument("--note", default="")
+    ap.add_argument("--zh-ocr", action="store_true", help="另外加跑中文剪輯 OCR 組（zh_ocr）")
     args = ap.parse_args()
 
     cfg = load_config()
     for kv in args.set:
         k, _, v = kv.partition("=")
         set_value(cfg, k, v)
-    gpath = cfg.translate.get("glossary")
-    glossary, corrections = load_glossary(gpath), load_corrections(gpath)
+    gpath, auto = cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")
+    glossary, corrections = load_glossary(gpath, auto), load_corrections(gpath, auto)
     engine = build_engine(cfg.asr)
-    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary))
+    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary, cfg.translate.get("auto_glossary")))
     translator = build_translator(cfg.translate, glossary)
+    thw = title_hw_for(cfg)
 
     items = []
     if args.group in ("all", "mae"):
         items += sorted(BENCH.glob("*.ref.json"))
     if args.group in ("all", "heldout"):
         items += sorted(HELDOUT.glob("*.ref.json"))
+    if args.group == "zh_ocr" or args.zh_ocr:
+        items += sorted(ZH_OCR.glob("*.ref.json"))
+    if args.group == "train_zh":
+        items += sorted(TRAIN_ZH.glob("*.ref.json"))
     if args.ids:
         items = [p for p in items if p.name.split(".")[0] in args.ids]
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     lines = [f"# 翻譯基準報告 {stamp}", "", f"- 設定變更：{args.set or '（目前設定）'}"]
     if args.note:
         lines.append(f"- 這次的修改：{args.note}")
-    rows, details = [], []
+    rows, details, dump = [], [], {}
     for p in items:
         vid = p.name.split(".")[0]
         refs = json.loads(p.read_text(encoding="utf-8"))
         audio = load_audio(str(p.with_name(f"{vid}.pcm")))
+        if thw is not None:
+            added = thw.apply(engine, bench_title(p.with_name(f"{vid}.pcm")))
+            print(f"{vid} 標題提示詞：{' '.join(added) or '（無）'}", flush=True)
         finals = recognize(audio, cfg, engine, corrections)
+        # 原始直播標題（模擬分頁標題；只有 translate.title_context 開啟時才會用到，B2）
+        translator.set_topic(TITLES.get(vid, ""))
         # 只比較人工字幕有涵蓋的時段（影片裡唱歌、沒上字幕的段落不算）
         finals = [e for e in finals if any(e.start < r["end"] + 1.5 and e.end > r["start"] - 1.5 for r in refs)]
         pairs = translate(finals, translator, cfg)
         ours = "".join(t for _, t in pairs)
         score = chrf(ours, "".join(r["text"] for r in refs))
         rows.append((vid, score, len(refs), len(pairs), p.parent.name))
-        print(f"{vid} chrF {score:.1f}", flush=True)
+        dump[vid] = {"group": p.parent.name, "ours": [t for _, t in pairs], "refs": [r["text"] for r in refs]}
+        print(f"{vid} chrF {score:.1f}" + (f"　重翻上一句 {LOOKAHEAD_STATS}" if cfg.translate.get("lookahead_gap_s") else ""), flush=True)
         details += [f"## {vid}　chrF {score:.1f}", "", "| 時間 | 人工字幕 | 我們的譯文 | 我們聽到的原文 |", "|---|---|---|---|"]
         for r in refs:  # 依時間把我們的句子對到人工字幕
             mine = [(e, t) for e, t in pairs if e.start < r["end"] and e.end > r["start"]]
@@ -123,13 +161,21 @@ def main() -> None:
     def mean(g):
         xs = [s for _, s, _, _, grp in rows if grp == g]
         return sum(xs) / len(xs) if xs else None
-    avg, held = mean("mae"), mean("heldout")
+    avg, held, zh, tz = mean("mae"), mean("heldout"), mean("zh_ocr"), mean("zh")
     summary = "　".join(x for x in [f"調校組（mae）{avg:.1f}" if avg is not None else "",
-                                    f"對照組（heldout）{held:.1f}" if held is not None else ""] if x)
+                                    f"對照組（heldout）{held:.1f}" if held is not None else "",
+                                    f"中文OCR組（zh_ocr）{zh:.1f}" if zh is not None else "",
+                                    f"訓練資料組（train_zh）{tz:.1f}" if tz is not None else ""] if x)
     lines += ["", f"**平均 chrF：{summary}**", "", "| 影片 | 組別 | chrF | 人工字幕句數 | 我們的句數 |", "|---|---|---|---|---|"]
     lines += [f"| {v} | {g} | {s:.1f} | {n} | {m} |" for v, s, n, m, g in rows]
     out = HERE / "reports" / f"translation-{stamp}.md"
     out.write_text("\n".join(lines + [""] + details), encoding="utf-8")
+    # 報告只留最新 40 份（數字已記在 experiments.md；不讓 reports 無限變大）
+    from live_translator.housekeeping import prune
+    prune(HERE / "reports", "translation-*.md", keep=40)
+    # 譯文原樣存一份：改後處理（例：哦→喔）時可以用同一份譯文重算分數，不受跑次變動影響（tuning/rescore.py）
+    out.with_suffix(".json").write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
+    prune(HERE / "reports", "translation-*.json", keep=40)
     print(f"\n平均 chrF {summary}；報告：{out}")
     translator.unload()
 

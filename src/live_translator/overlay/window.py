@@ -4,12 +4,43 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Callable
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPropertyAnimation, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QLabel, QMenu, QSystemTrayIcon, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 from ..events import SubtitleEvent
+
+
+VISIBILITY = {"auto": "只在聽譯時顯示", "always": "一直顯示", "hidden": "隱藏"}
+
+
+def should_show(mode: str, listening: bool | None, idle: bool = False) -> bool:
+    """字幕視窗要不要顯示。listening=None 是還在載入模型（顯示載入進度）。
+    idle＝聽譯中但一段時間沒人說話：auto 模式下先藏起來，有新字幕再出現（參考知了 Cicada，11-30）。"""
+    if mode == "hidden":
+        return False
+    if mode == "always":
+        return True
+    return listening is not False and not idle
+
+
+# 錄影、截圖、直播畫面擷取時不要拍到字幕視窗（Windows 10 2004 起；舊版 Windows 會失敗，就照常顯示）
+WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x0, 0x11
+
+
+def set_capture_hidden(win_id: int, hidden: bool) -> bool:
+    import sys
+
+    if sys.platform != "win32" or not win_id:
+        return False
+    import ctypes
+
+    try:
+        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(
+            ctypes.c_void_p(win_id), WDA_EXCLUDEFROMCAPTURE if hidden else WDA_NONE))
+    except Exception:
+        return False
 
 
 class _Bridge(QObject):
@@ -18,6 +49,10 @@ class _Bridge(QObject):
     language = Signal(str)
     quit = Signal()
     engine = Signal(str)
+    listening = Signal(bool)
+    visibility = Signal(str)
+    update = Signal(str, str)
+    screen = Signal(bool)
 
 
 def _make_icon(size: int = 64) -> QIcon:
@@ -64,20 +99,34 @@ class HistoryWindow(QWidget):
         if geo is not None:
             self.restoreGeometry(geo)
 
+        # 每句後面的「⚑」：點了就標記「這句怪怪的」（OverlayWindow 設定 on_flag(id)）
+        self.on_flag: Callable[[int], None] | None = None
+        self.view.anchorClicked.connect(self._on_link)
+
+    def _on_link(self, url) -> None:
+        s = url.toString()
+        if s.startswith("flag:") and self.on_flag is not None:
+            self.on_flag(int(s[5:]))
+
     @staticmethod
-    def _html(ev: SubtitleEvent) -> str:
+    def _html(ev: SubtitleEvent, flagged: bool = False) -> str:
         from html import escape
 
         tgt = escape(ev.target) if ev.state == "translated" else "<span style='color:#777'>翻譯中…</span>"
+        mark = ""
+        if ev.state == "translated":
+            mark = (" <span style='color:#E8552B;font-size:12px'>✓ 已標記</span>" if flagged else
+                    f" <a href='flag:{ev.id}' style='color:#777;font-size:12px;text-decoration:none'>⚑ 這句怪怪的</a>")
         return (f"<div style='margin-bottom:10px'><span style='color:#6a9fd8;font-size:12px'>"
                 f"{_fmt_time(ev.start)}</span> <span style='color:#aaa'>{escape(ev.source)}</span><br>"
-                f"<b>{tgt}</b></div>")
+                f"<b>{tgt}</b>{mark}</div>")
 
-    def set_items(self, items: list[SubtitleEvent]) -> None:
+    def set_items(self, items: list[SubtitleEvent], flagged: set[int] | None = None) -> None:
+        flagged = flagged or set()
         bar = self.view.verticalScrollBar()
         at_bottom = bar.value() >= bar.maximum() - 4
         old = bar.value()
-        self.view.setHtml("".join(self._html(e) for e in items))
+        self.view.setHtml("".join(self._html(e, e.id in flagged) for e in items))
         bar.setValue(bar.maximum() if at_bottom else old)
 
     def closeEvent(self, e):
@@ -89,13 +138,18 @@ class OverlayWindow(QWidget):
     def __init__(self, cfg, on_pause: Callable[[bool], None] | None = None,
                  on_quit: Callable[[], None] | None = None,
                  on_language: Callable[[str], None] | None = None, language: str = "auto",
-                 on_engine: Callable[[str], None] | None = None, engine: str = "whisper"):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+                 on_engine: Callable[[str], None] | None = None, engine: str = "whisper",
+                 on_visibility: Callable[[str], None] | None = None):
+        # WindowDoesNotAcceptFocus＋WA_ShowWithoutActivating：出現、隱藏時不搶走遊戲或瀏覽器的鍵盤焦點
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.cfg = cfg
         self.on_pause = on_pause
         self.on_quit = on_quit
         self.on_language = on_language
         self.on_engine = on_engine
+        self.on_visibility = on_visibility
         self.engine = engine
         self.language = language
         self.max_lines = int(cfg.get("lines", 2))
@@ -113,6 +167,29 @@ class OverlayWindow(QWidget):
         self.click_through = False
         self.paused = False
         self.settings = QSettings("live-translator", "overlay")
+        # 什麼時候顯示字幕視窗（11-26 使用者：只看影片字幕翻譯時，這條空的視窗一直擋著）
+        #   auto＝只在聽譯時顯示（預設）、always＝一直顯示、hidden＝隱藏（字幕紀錄、系統匣照常）
+        self.visibility = str(self.settings.value("visibility", cfg.get("visibility", "auto")))
+        if self.visibility not in VISIBILITY:
+            self.visibility = "auto"
+        self.listening: bool | None = None   # None＝還在載入（照常顯示載入進度）
+
+        # 沒人說話時自動隱藏（auto 模式）：最後一則字幕後 idle_hide_sec 秒；0＝不隱藏
+        self.idle = False
+        self.idle_hide_sec = float(self.settings.value("idle_hide_sec", cfg.get("idle_hide_sec", 8)))
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._on_idle)
+        # 滑鼠停在字幕上一下就變淡，看得到、點得到下面的影片；用滾輪、拖曳時恢復
+        self.hover_opacity = float(cfg.get("hover_opacity", 0.25))
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.timeout.connect(lambda: self._fade_to(self.hover_opacity))
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(250)
+        # 錄影、截圖時不拍到字幕（預設關：有人就是要錄有字幕的畫面）
+        self.capture_hidden = str(self.settings.value(
+            "capture_hidden", cfg.get("hide_from_capture", False))).lower() in ("true", "1")
 
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle("Orange Live Translate")
@@ -121,8 +198,11 @@ class OverlayWindow(QWidget):
         self.layout_ = QVBoxLayout(self)
         self.layout_.setContentsMargins(18, 10, 18, 10)
         self.layout_.setSpacing(2)
+        # 字的大小：使用引導或系統匣調過就以那個為準（存在 QSettings），否則用設定檔
+        self.font_size = int(self.settings.value("font_size", cfg.get("font_size", 26)))
         self.src_font = QFont("Meiryo UI", int(cfg.get("source_font_size", 16)))
-        self.tgt_font = QFont("Microsoft JhengHei UI", int(cfg.get("font_size", 26)), QFont.Bold)
+        self.tgt_font = QFont("Microsoft JhengHei UI", self.font_size, QFont.Bold)
+        self.show_source = str(self.settings.value("show_source", self.show_source)).lower() in ("true", "1")
         self.status_label = QLabel("")
         self.status_label.setFont(QFont("Microsoft JhengHei UI", 11))
         self.status_label.setStyleSheet("color:#9ad;")
@@ -150,6 +230,19 @@ class OverlayWindow(QWidget):
         self.bridge.language.connect(self._sync_language)
         self.bridge.quit.connect(self._quit)
         self.bridge.engine.connect(self._sync_engine)
+        self.bridge.listening.connect(self._on_listening)
+        self.bridge.visibility.connect(self._apply_visibility_mode)
+        self.bridge.update.connect(self._on_update)
+        self.bridge.screen.connect(self._sync_screen)
+        self.update_url = ""
+        # 畫面翻譯（讀遊戲對話框的字）：app.py 設定 on_screen(區域或 None)；區域存在 QSettings
+        self.on_screen: Callable[[tuple | None], None] | None = None
+        self.screen_on = False
+        # 「這句怪怪的」：app.py 設定 on_flag(字幕)，記下來給調校用；回傳 False＝沒辦法記（沒存字幕紀錄）
+        self.on_flag: Callable[[SubtitleEvent], bool] | None = None
+        self.flagged: set[int] = set()
+        self._selector = None
+        self._flash = None
         self._setup_tray()
         self._restore_position()
         self._render()
@@ -164,6 +257,82 @@ class OverlayWindow(QWidget):
 
     def set_status(self, text: str) -> None:
         self.bridge.status.emit(text)
+
+    def set_listening(self, on: bool) -> None:
+        """執行緒安全：開始／停止聽譯（auto 模式下決定要不要顯示視窗）。"""
+        self.bridge.listening.emit(on)
+
+    def set_visibility(self, mode: str) -> None:
+        """執行緒安全：auto／always／hidden（系統匣選單或 Chrome 擴充功能選單）。"""
+        if mode in VISIBILITY:
+            self.bridge.visibility.emit(mode)
+
+    def notify_update(self, version: str, url: str) -> None:
+        """執行緒安全：有新版（updates.py 在背景查到）。"""
+        self.bridge.update.emit(version, url)
+
+    def _on_update(self, version: str, url: str) -> None:
+        self.update_url = url
+        self.act_update.setText(f"有新版 {version}：開啟下載頁…")
+        self.act_update.setVisible(True)
+        self.tray.showMessage("Orange Live Translate", f"有新版 {version}，點這裡開啟下載頁",
+                              QSystemTrayIcon.Information, 8000)
+
+    def _open_update(self) -> None:
+        if self.update_url:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl(self.update_url))
+
+    def should_show(self) -> bool:
+        return should_show(self.visibility, self.listening, self.idle)
+
+    def _on_listening(self, on: bool) -> None:
+        self.listening = on
+        self.idle = False
+        self._kick_idle()
+        self._update_visible()
+
+    # ---- 沒人說話時自動隱藏 ----
+    def _kick_idle(self) -> None:
+        """有新字幕：取消隱藏，重新計時。"""
+        if self.idle_hide_sec > 0:
+            self._idle_timer.start(int(self.idle_hide_sec * 1000))
+        else:
+            self._idle_timer.stop()
+
+    def _on_idle(self) -> None:
+        # 正在看舊字幕、滑鼠停在上面、有狀態訊息（載入中、已暫停）時不藏；
+        # 畫面翻譯時也不藏（玩家可能還在讀這一句，遊戲不像直播一直有人說話）
+        if self.scroll > 0 or self.underMouse() or self.status_label.text() or self.screen_on:
+            self._kick_idle()
+            return
+        self.idle = True
+        self._update_visible()
+
+    def _toggle_idle_hide(self, on: bool) -> None:
+        self.idle_hide_sec = float(self.cfg.get("idle_hide_sec", 8) or 8) if on else 0
+        self.settings.setValue("idle_hide_sec", self.idle_hide_sec)
+        self.idle = False
+        self._kick_idle()
+        self._update_visible()
+
+    def _apply_visibility_mode(self, mode: str) -> None:
+        self.visibility = mode
+        self.settings.setValue("visibility", mode)
+        if mode in self.vis_actions:
+            self.vis_actions[mode].setChecked(True)
+        self._update_visible()
+        if self.on_visibility:
+            self.on_visibility(mode)
+
+    def _update_visible(self) -> None:
+        if self.should_show():
+            if not self.isVisible():
+                self.show()
+        elif self.isVisible():
+            self.hide()
 
     # ---- 事件處理 ----
     def _on_status(self, text: str) -> None:
@@ -180,8 +349,13 @@ class OverlayWindow(QWidget):
                 del self.items[ev.id]
         else:
             cur = self.items.get(ev.id)
-            # 翻譯完成後不要被晚到的 partial 蓋掉
-            if not (cur and cur.state == "translated" and ev.state != "translated"):
+            if cur and cur.state == "partial" and ev.state == "partial" and not ev.target and cur.target:
+                # 辨識中的字更新了，暫定譯文先留著，等下一次暫定譯文或定稿
+                ev = SubtitleEvent(ev.id, "partial", ev.source, cur.target, ev.start, ev.end, ev.lang)
+            # 翻譯完成（或已定稿）後不要被晚到的 partial（例：晚到的暫定譯文）蓋掉
+            late = cur and ev.state != "translated" and (
+                cur.state == "translated" or (cur.state == "final" and ev.state == "partial"))
+            if not late:
                 self.items[ev.id] = ev
             self.items.move_to_end(ev.id)
             self.items = OrderedDict(sorted(self.items.items()))
@@ -189,6 +363,10 @@ class OverlayWindow(QWidget):
             self.items.popitem(last=False)
         self._update_history(ev)
         self._render()
+        if ev.state in ("partial", "final", "translated"):
+            self.idle = False
+            self._kick_idle()
+            self._update_visible()
 
     def _update_history(self, ev: SubtitleEvent) -> None:
         if ev.state in ("drop", "retract"):
@@ -206,10 +384,123 @@ class OverlayWindow(QWidget):
         else:
             return
         if self.history_win is not None and self.history_win.isVisible():
-            self.history_win.set_items(list(self.history.values()))
+            self.history_win.set_items(list(self.history.values()), self.flagged)
+
+    # ---- 滑鼠停在字幕上變淡 ----
+    def _fade_to(self, value: float) -> None:
+        if abs(self.windowOpacity() - value) < 0.01:
+            return
+        self._fade.stop()
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(value)
+        self._fade.start()
+
+    def _hover_hold(self) -> None:
+        """正在用滾輪、拖曳：先恢復清楚，停下 1.5 秒後再變淡。"""
+        self._fade_to(1.0)
+        if self.hover_opacity < 1 and self.underMouse():
+            self._hover_timer.start(1500)
+
+    def enterEvent(self, e):
+        if self.hover_opacity < 1 and self._drag is None:
+            self._hover_timer.start(600)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover_timer.stop()
+        self._fade_to(1.0)
+        super().leaveEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.capture_hidden or self.screen_on:
+            set_capture_hidden(int(self.winId()), True)
+
+    # ---- 畫面翻譯 ----
+    def screen_region(self) -> tuple[int, int, int, int] | None:
+        v = str(self.settings.value("screen_region", "") or "")
+        try:
+            r = tuple(int(x) for x in v.split(","))
+        except ValueError:
+            return None
+        return r if len(r) == 4 and r[2] > 0 and r[3] > 0 else None
+
+    def _toggle_screen(self, on: bool) -> None:
+        if on == self.screen_on:
+            return
+        if on and self.screen_region() is None:
+            self.act_screen.setChecked(False)   # 先框選，框好再開
+            self._choose_region()
+            return
+        self._set_screen(on)
+
+    def _set_screen(self, on: bool) -> None:
+        self.screen_on = on
+        self.act_screen.blockSignals(True)
+        self.act_screen.setChecked(on)
+        self.act_screen.blockSignals(False)
+        # 讀字時一定不能截到自己的中文字幕；關掉後恢復使用者原本的設定
+        ok = set_capture_hidden(int(self.winId()), on or self.capture_hidden)
+        if on and not ok:
+            self.tray.showMessage("Orange Live Translate",
+                                  "這個版本的 Windows 無法讓截圖略過字幕視窗，請把字幕視窗移到框選區域外面",
+                                  QSystemTrayIcon.Warning, 5000)
+        if on:
+            self._flash_region()
+        if self.on_screen:
+            self.on_screen(self.screen_region() if on else None)
+
+    def _choose_region(self) -> None:
+        from .region import RegionSelector
+
+        if self._selector is not None:
+            return
+
+        def done(rect):
+            self._selector = None
+            if rect is None:
+                return
+            self.settings.setValue("screen_region", ",".join(str(int(x)) for x in rect))
+            if self.screen_on and self.on_screen:
+                self.on_screen(rect)   # 已經在讀：換區域
+                self._flash_region()
+            else:
+                self._set_screen(True)
+
+        self._selector = RegionSelector(done)
+        self._selector.open()
+
+    def _flash_region(self) -> None:
+        from .region import RegionFlash
+
+        r = self.screen_region()
+        if r:
+            self._flash = RegionFlash(r)
+            self._flash.show()
+
+    def set_screen_active(self, on: bool) -> None:
+        """執行緒安全：app.py 啟動畫面翻譯失敗時關掉勾選。"""
+        self.bridge.screen.emit(on)
+
+    def _sync_screen(self, on: bool) -> None:
+        if on != self.screen_on:
+            self.screen_on = on
+            self.act_screen.blockSignals(True)
+            self.act_screen.setChecked(on)
+            self.act_screen.blockSignals(False)
+            set_capture_hidden(int(self.winId()), on or self.capture_hidden)
+
+    def _toggle_capture_hidden(self, on: bool) -> None:
+        self.capture_hidden = on
+        self.settings.setValue("capture_hidden", on)
+        ok = set_capture_hidden(int(self.winId()), on or self.screen_on)
+        if on and not ok:
+            self.tray.showMessage("Orange Live Translate", "這個版本的 Windows 不支援錄影時隱藏字幕（需要 Windows 10 2004 以上）",
+                                  QSystemTrayIcon.Warning, 3000)
 
     # ---- 往回看舊字幕 ----
     def wheelEvent(self, e):
+        self._hover_hold()
         steps = int(e.angleDelta().y() / 120) or (1 if e.angleDelta().y() > 0 else -1)
         n = len(self.history)
         self.scroll = max(0, min(self.scroll + steps, max(0, n - self.max_lines)))
@@ -227,10 +518,22 @@ class OverlayWindow(QWidget):
     def open_history(self):
         if self.history_win is None:
             self.history_win = HistoryWindow()
-        self.history_win.set_items(list(self.history.values()))
+            self.history_win.on_flag = self._flag_by_id
+        self.history_win.set_items(list(self.history.values()), self.flagged)
         self.history_win.show()
         self.history_win.raise_()
         self.history_win.activateWindow()
+
+    def open_records(self):
+        from .records import RecordsWindow
+
+        if getattr(self, "records_win", None) is None:
+            self.records_win = RecordsWindow()
+        else:
+            self.records_win.refresh()
+        self.records_win.show()
+        self.records_win.raise_()
+        self.records_win.activateWindow()
 
     def _render(self) -> None:
         if self.scroll > 0:
@@ -253,8 +556,10 @@ class OverlayWindow(QWidget):
                 s.setVisible(self.show_source or ev.state != "translated")
                 if ev.state == "partial":
                     s.setStyleSheet("color:#bbbbbb;")
-                    t.setText("")
-                    t.setVisible(False)
+                    # 暫定譯文（長句還沒講完時先翻的）：灰色，定稿後整句重翻蓋掉
+                    t.setText(ev.target or "")
+                    t.setStyleSheet("color:#aaaaaa;")
+                    t.setVisible(bool(ev.target))
                 elif ev.state == "final":
                     s.setStyleSheet("color:#dddddd;")
                     t.setText("…")
@@ -290,6 +595,8 @@ class OverlayWindow(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._hover_timer.stop()
+            self._fade_to(1.0)
 
     def mouseMoveEvent(self, e):
         if self._drag is not None:
@@ -298,9 +605,67 @@ class OverlayWindow(QWidget):
     def mouseReleaseEvent(self, e):
         self._drag = None
         self.settings.setValue("pos", self.pos())
+        self._hover_hold()
 
     def contextMenuEvent(self, e):
-        self.menu.exec(e.globalPos())
+        rows = self.flag_candidates()
+        if not rows or self.on_flag is None:
+            self.menu.exec(e.globalPos())
+            return
+        # 右鍵字幕：最上面先列出畫面上的句子，點一下就標記「這句怪怪的」，下面是原本的選單
+        menu = QMenu(self)
+        title = menu.addAction("這句怪怪的（點一下標記，之後拿來改進）")
+        title.setEnabled(False)
+        for ev in reversed(rows):
+            text = ev.target if len(ev.target) <= 28 else ev.target[:27] + "…"
+            a = menu.addAction(("✓ 已標記：" if ev.id in self.flagged else "⚑ ") + text)
+            a.setEnabled(ev.id not in self.flagged)
+            a.triggered.connect(lambda _=False, x=ev: self.flag(x))
+        menu.addSeparator()
+        menu.addActions(self.menu.actions())
+        menu.exec(e.globalPos())
+
+    # ---- 「這句怪怪的」標記 ----
+    def flag_candidates(self) -> list[SubtitleEvent]:
+        """可以標記的句子：最新幾句已翻好的（往回捲時就是捲到的那幾句），舊的在前。"""
+        if self.scroll > 0:
+            hist = list(self.history.values())
+            end = len(hist) - self.scroll
+            rows = hist[max(0, end - self.max_lines):end]
+        else:   # 最新的幾句已翻好的（剛被擠掉的那句也還能標）
+            rows = [e for e in self.history.values() if e.state == "translated"][-self.max_lines:]
+        return [e for e in rows if e.state == "translated" and e.target]
+
+    def flag(self, ev: SubtitleEvent) -> bool:
+        if self.on_flag is None or ev.id in self.flagged:
+            return False
+        ok = bool(self.on_flag(ev))
+        if ok:
+            self.flagged.add(ev.id)
+            self._flash_status("已標記這句，謝謝！之後會用錄音找出是聽錯還是翻錯")
+        else:
+            self._flash_status("沒辦法標記：設定裡關掉了字幕紀錄（log.save_srt）")
+        if self.history_win is not None and self.history_win.isVisible():
+            self.history_win.set_items(list(self.history.values()), self.flagged)
+        return ok
+
+    def _flag_latest(self) -> None:
+        rows = self.flag_candidates() if self.scroll == 0 else []
+        rows = rows or [e for e in self.history.values() if e.state == "translated" and e.target][-1:]
+        if rows:
+            self.flag(rows[-1])
+        else:
+            self._flash_status("還沒有翻好的字幕可以標記")
+
+    def _flag_by_id(self, eid: int) -> None:
+        ev = self.history.get(eid)
+        if ev is not None:
+            self.flag(ev)
+
+    def _flash_status(self, text: str, ms: int = 4000) -> None:
+        old = self.status_label.text()
+        self._on_status(text)
+        QTimer.singleShot(ms, lambda: self.status_label.text() == text and self._on_status(old))
 
     def _restore_position(self):
         pos = self.settings.value("pos")
@@ -322,6 +687,13 @@ class OverlayWindow(QWidget):
         self.act_source.toggled.connect(self._toggle_source)
         act_history = QAction("字幕紀錄…（雙擊字幕框）", self)
         act_history.triggered.connect(self.open_history)
+        act_records = QAction("直播紀錄…（以前的場次、點句子播放錄音）", self)
+        act_records.triggered.connect(self.open_records)
+        self.on_onboarding: Callable[[], None] | None = None   # app.py 設定：開啟使用引導
+        act_guide = QAction("使用引導…", self)
+        act_guide.triggered.connect(lambda: self.on_onboarding and self.on_onboarding())
+        act_flag = QAction("剛剛那句怪怪的（標記，之後拿來改進）", self)
+        act_flag.triggered.connect(self._flag_latest)
         act_clear = QAction("清除字幕", self)
         act_clear.triggered.connect(self._clear)
         act_quit = QAction("結束", self)
@@ -350,14 +722,52 @@ class OverlayWindow(QWidget):
             self.engine_group.addAction(a)
             eng_menu.addAction(a)
             self.engine_actions[code] = a
+        # 字幕視窗什麼時候顯示
+        vis_menu = self.menu.addMenu("字幕視窗")
+        self.vis_group = QActionGroup(self)
+        self.vis_actions: dict[str, QAction] = {}
+        for code, label in VISIBILITY.items():
+            a = QAction(label, self, checkable=True)
+            a.setChecked(code == self.visibility)
+            a.triggered.connect(lambda _=False, c=code: self._apply_visibility_mode(c))
+            self.vis_group.addAction(a)
+            vis_menu.addAction(a)
+            self.vis_actions[code] = a
+        vis_menu.addSeparator()
+        self.act_idle = QAction("沒人說話時自動隱藏", self, checkable=True)
+        self.act_idle.setChecked(self.idle_hide_sec > 0)
+        self.act_idle.toggled.connect(self._toggle_idle_hide)
+        self.act_capture = QAction("錄影、截圖時不拍到字幕", self, checkable=True)
+        self.act_capture.setChecked(self.capture_hidden)
+        self.act_capture.toggled.connect(self._toggle_capture_hidden)
+        vis_menu.addAction(self.act_idle)
+        vis_menu.addAction(self.act_capture)
+        # 畫面翻譯：讀遊戲對話框上的日文（不用聽聲音）
+        scr_menu = self.menu.addMenu("畫面翻譯（遊戲字幕）")
+        self.act_screen = QAction("讀畫面上的字來翻譯", self, checkable=True)
+        self.act_screen.toggled.connect(self._toggle_screen)
+        act_region = QAction("重新框選區域…", self)
+        act_region.triggered.connect(self._choose_region)
+        act_show_region = QAction("顯示目前的區域", self)
+        act_show_region.triggered.connect(self._flash_region)
+        for a in (self.act_screen, act_region, act_show_region):
+            scr_menu.addAction(a)
         self.menu.addSeparator()
-        for a in (act_history, self.act_pause, self.act_through, self.act_source, act_clear):
+        for a in (act_flag, act_history, act_records, self.act_pause, self.act_through, self.act_source, act_clear):
             self.menu.addAction(a)
         self.menu.addSeparator()
+        self.act_update = QAction("", self)
+        self.act_update.setVisible(False)
+        self.act_update.triggered.connect(self._open_update)
+        self.menu.addAction(self.act_update)
+        self.menu.addAction(act_guide)
         self.menu.addAction(act_quit)
+        from .. import __version__
+
         self.tray = QSystemTrayIcon(_make_icon(), self)
-        self.tray.setToolTip("Orange Live Translate")
+        self.tray.setToolTip(f"Orange Live Translate {__version__}")
         self.tray.setContextMenu(self.menu)
+        self.tray.messageClicked.connect(self._open_update)
         self.tray.show()
 
     # ---- 辨識模型 ----
@@ -402,12 +812,31 @@ class OverlayWindow(QWidget):
     def _toggle_click_through(self, on: bool):
         self.click_through = on
         self.setWindowFlag(Qt.WindowTransparentForInput, on)
-        self.show()
+        if self.should_show():   # 改視窗旗標會把視窗藏起來，要重新顯示
+            self.show()
         self.update()
 
     def _toggle_source(self, on: bool):
         self.show_source = on
+        self.settings.setValue("show_source", on)
         self._render()
+
+    def set_font_size(self, size: int) -> None:
+        """譯文字的大小（原文跟著按比例），立刻套用並記住。"""
+        self.font_size = max(14, min(60, int(size)))
+        self.settings.setValue("font_size", self.font_size)
+        self.tgt_font.setPointSize(self.font_size)
+        self.src_font.setPointSize(max(10, round(self.font_size * 0.6)))
+        for s, t in self.labels:
+            s.setFont(self.src_font)
+            t.setFont(self.tgt_font)
+        self._render()
+
+    def reset_position(self) -> None:
+        """字幕視窗移回螢幕下方中間。"""
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(screen.center().x() - self.width() // 2, screen.bottom() - 220)
+        self.settings.setValue("pos", self.pos())
 
     def _clear(self):
         # 只清畫面，字幕紀錄保留

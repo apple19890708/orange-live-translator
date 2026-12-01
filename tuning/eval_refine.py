@@ -35,10 +35,10 @@ def main() -> None:
     for kv in args.set:
         k, _, v = kv.partition("=")
         set_value(cfg, k, v)
-    gpath = cfg.translate.get("glossary")
-    glossary, corrections = load_glossary(gpath), load_corrections(gpath)
+    gpath, auto = cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")
+    glossary, corrections = load_glossary(gpath, auto), load_corrections(gpath, auto)
     engine = WhisperEngine(dict(cfg.asr))
-    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary))
+    engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary, cfg.translate.get("auto_glossary")))
 
     a = load_audio(str(HERE / "benchmark" / "utano_announce.pcm"))
     lines = transcribe_file(a, cfg, engine)

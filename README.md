@@ -42,7 +42,6 @@ py -3.12 -m venv .venv
 | | Whisper large-v3（預設） | anime-whisper |
 |---|---|---|
 | 擅長 | 一般說話、公告、專有名詞、英文 | 動畫腔、情緒化口語、笑聲喘氣 |
-| 白玖ウタノ公告段落錯誤率 | 7.2% | 12.5% |
 | 注意 | | 只會日文；會把咳嗽寫成「コホン」；句尾「。」常省略 |
 
 ### 切換語言（日文／英文）
@@ -53,19 +52,41 @@ py -3.12 -m venv .venv
 
 ### 字幕顯示在哪裡
 
-- **桌面字幕視窗**：任何網站都會顯示。**滑鼠滾輪往上捲**可看舊字幕（30 秒沒動或捲回底部就回到即時）；**雙擊字幕框**開「字幕紀錄」視窗，列出全部字幕和時間，可選取複製。左鍵拖曳移動；右鍵或系統匣圖示可暫停、滑鼠穿透、顯示／隱藏原文、切換語言、結束。灰色斜體是辨識中的暫定文字，白色粗體是譯文。
-- **YouTube 影片上**：擴充功能直接把字幕疊在播放器上，`Alt+T` 開關。
+- **桌面字幕視窗**：任何網站都會顯示。**預設只在聽譯時出現**（只看影片字幕翻譯時自動收起），系統匣右鍵「字幕視窗」或擴充功能選單「桌面字幕視窗」可改成一直顯示／隱藏。**滑鼠滾輪往上捲**可看舊字幕（30 秒沒動或捲回底部就回到即時）；**雙擊字幕框**開「字幕紀錄」視窗，列出全部字幕和時間，可選取複製。左鍵拖曳移動；右鍵或系統匣圖示可暫停、滑鼠穿透、顯示／隱藏原文、切換語言、結束。灰色斜體是辨識中的暫定文字，白色粗體是譯文。
+- **YouTube 影片上**：只顯示「影片原有字幕」的翻譯，`Alt+T` 開關。
   - 有官方繁中字幕的影片 → 直接用。
-  - 有日文／英文字幕的影片（沒按聽譯時）→ 抓字幕整份翻譯，依播放時間顯示，快取在 `cache/subs`。
-  - 按了「聽譯這個分頁」→ 一律顯示即時聽譯結果。
+  - 有日文／英文字幕的影片 → 抓字幕整份翻譯，依播放時間顯示，快取在 `cache/subs`。
+  - 即時聽譯的字幕只在桌面字幕視窗。**聽譯進行中**（按了「聽譯這個分頁」，或來源是系統聲音），影片上不顯示任何字幕，畫面上只有一個字幕框。
+  - **影片上的狀態提示**：沒有日文字幕、直播中、字幕讀取失敗時，影片下方會出現橘框提示「按 Alt+Shift+L 開始即時聽譯」（10 秒後收起）；開始聽譯時提示「字幕顯示在桌面字幕視窗」；影片字幕翻譯中會顯示進度。換影片時，前一部還沒翻完的影片字幕會停掉，先翻新的。影片字幕**從目前播放位置開始翻**（跳進度就跟著跳，翻到最後再回頭補前面），**翻好的每批都存在 `cache/subs`**，重新整理或換頁回來會接著翻；翻譯中斷時按擴充功能選單的「繼續翻譯影片字幕」，想重翻按「清除這部影片的翻譯」。
 - 只想看 YouTube 上的字幕、不要桌面視窗：`config.yaml` 裡設 `overlay.enabled: false`。
+
+### 「這句怪怪的」：回報翻錯
+
+看直播時覺得哪一句中文不通順、不合理，**在字幕上按右鍵**，選單最上面會列出最近幾句，點一下就標記（滑鼠穿透時用系統匣「剛剛那句怪怪的」；「字幕紀錄」視窗每句後面也有「⚑ 這句怪怪的」）。不用懂日文，也不用判斷是聽錯還是翻錯。
+
+- 標記記在 `logs/live-*.flags.jsonl`（和字幕紀錄、錄音同名）；舊錄音被刪掉前，標記過的段落（前後各 15 秒）會先剪到 `logs/flagged/`（最多 200 段，`log.keep_flagged`）。
+- `.\run.bat flags` 列出所有標記過的句子和錄音位置，調校時用它做成回歸案例。
+
+### 畫面翻譯（遊戲字幕）
+
+有字幕的遊戲不用聽聲音，直接讀畫面上的日文來翻譯：
+
+1. 遊戲改成「無邊框視窗」或視窗模式（獨佔全螢幕時字幕視窗蓋不上去，有些遊戲也截不到）。
+2. 系統匣右鍵「畫面翻譯（遊戲字幕）」→「讀畫面上的字來翻譯」，第一次會要你框選區域：拖曳框住遊戲的對話框（只框文字的範圍，框小一點讀得比較快）。
+3. 之後每次對話框的字打完，約 1.5 秒後字幕視窗就出現中文。「重新框選區域…」可以換位置，「顯示目前的區域」會閃一下框線。
+
+- 畫面翻譯時聲音辨識會暫停，並釋放語音辨識模型（省約 2.9GB 顯示記憶體）；關掉畫面翻譯就重新載入。結束程式時開著畫面翻譯，下次開啟會直接接著讀。
+- 讀字時字幕視窗一定設成「截圖不拍到」，所以就算字幕視窗疊在對話框上，也不會讀到自己的中文。
+- 讀字用 manga-ocr（`kha-white/manga-ocr-base`，約 450MB，第一次使用從 Hugging Face 下載）在處理器上跑，不佔顯示卡；需要的套件：`pip install -e .[screen]`。
+- 只支援橫書日文。藝術字、很小的字、半透明對話框後面背景一直在動時，可能讀錯或比較慢；可先截一張遊戲畫面用 `.\run.bat ocr 圖片.png --translate` 試讀。
+- 調整：`config.yaml` 的 `screen:`（多久截一次、畫面停多久才讀等）。
 
 ### 直播後精聽
 
 直播結束後，用自動存下的錄音重新仔細辨識一次，產出比即時字幕更準的雙語字幕：
 
 ```powershell
-.un.bat refine logs\live-20261123-180716.pcm
+.\run.bat refine logs\live-20261123-180716.pcm
 ```
 
 - 輸出 `*.refined.srt`（精聽雙語字幕）與 `*.refined.md`（和即時字幕逐字比對，列出兩邊聽成不同字的地方）。
@@ -89,7 +110,7 @@ py -3.12 -m venv .venv
 重新產生 exe（只有改 `launcher/launcher.py` 才需要）：
 
 ```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --noconsole --name OrangeLiveTranslate --icon D:/program/live-translator/launcher/icon.ico --distpath dist --workpath build --specpath build launcher/launcher.py
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --onefile --noconsole --name OrangeLiveTranslate --icon "$PWD\launcher\icon.ico" --distpath dist --workpath build --specpath build launcher/launcher.py
 ```
 
 ## 設定
@@ -120,6 +141,21 @@ py -3.12 -m venv .venv
 
 即時字幕會存成 `logs/live-*.srt`。
 
+## 打包給其他人
+
+```powershell
+.\.venv\Scripts\python.exe packaging\make_package.py
+```
+
+會產生 `dist\OrangeLiveTranslate-版本.zip`（約 8MB）和核對檔 `.sha256.txt`（`dist\` 各只留最近 3 份）。對方解壓縮後雙擊「安裝.bat」：自動檢查顯示卡、安裝 Python 3.12 與 Ollama（會先詢問）、建立程式環境、下載翻譯與辨識模型（約 9GB）、建立桌面捷徑，最後說明怎麼裝 Chrome 擴充功能。步驟說明在 `packaging\安裝說明.txt`。
+
+- **調校成果都在包裡**：程式碼（`src/`）、量測過的預設值（`config.example.yaml`）、共用詞彙表（`glossary.example.yaml`）、自動詞彙表（`data/auto_glossary.yaml`）。
+- **不會帶到**：你的 `config.yaml`、`glossary.yaml`、`user_state.json`、`logs/`、`cache/`、評分資料。所以想讓別人也有的設定，要寫進 `config.example.yaml`／`glossary.example.yaml`。
+- 模型不放進包裡，由安裝腳本從官方來源下載（Sakura 授權不可商用）。
+- **版本號**只寫在 `VERSION`（程式、擴充功能、安裝包共用）。發新版：`packaging\bump_version.py 0.3.1` → 在 `CHANGELOG.md` 最上面寫白話更新說明 → 打包。版本不一致時打包會停下來。
+- **檢查新版**：`config.example.yaml` 的 `update.repo` 填發佈用的 GitHub 專案（帳號/專案名稱）後，使用者開啟時每天最多查一次 GitHub Releases，有新版在系統匣通知（只開下載頁，不自動安裝）。發佈時把 zip 和 `.sha256.txt` 一起放到 Release。
+- 拿到的人可以這樣核對檔案：`Get-FileHash OrangeLiveTranslate-0.3.0.zip`，和 `.sha256.txt` 裡的值相同就沒有損壞或被改過。
+
 ## 結構
 
 ```
@@ -129,7 +165,8 @@ src/live_translator/
   translate/   翻譯介面、Ollama／OpenAI 相容實作、OpenCC 簡轉繁、詞彙表
   subtitles/   YouTube 字幕（yt-dlp）、json3／SRT
   server/      WebSocket（只聽 127.0.0.1、只接受擴充功能來源）
-  overlay/     PySide6 浮動字幕視窗
+  overlay/     PySide6 浮動字幕視窗、直播紀錄、使用引導、框選畫面區域
+  screen/      畫面翻譯：截圖、等字停下來、讀字（RapidOCR 找位置＋manga-ocr 讀字）
 extension/     Chrome 擴充功能（MV3）
 ```
 

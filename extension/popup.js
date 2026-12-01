@@ -1,23 +1,37 @@
 const $ = (id) => document.getElementById(id);
 
 async function init() {
-  const st = await chrome.storage.local.get(["enabled", "mode", "showSource", "fontSize", "serverUrl"]);
+  const st = await chrome.storage.local.get(["enabled", "showSource", "fontSize", "serverUrl"]);
   $("enabled").checked = st.enabled ?? true;
-  $("mode").value = st.mode ?? "auto";
   $("showSource").checked = st.showSource ?? true;
   $("fontSize").value = st.fontSize ?? 26;
   $("serverUrl").value = st.serverUrl ?? "ws://127.0.0.1:8765";
 
   $("enabled").onchange = (e) => chrome.storage.local.set({ enabled: e.target.checked });
-  $("mode").onchange = (e) => chrome.storage.local.set({ mode: e.target.value });
   $("showSource").onchange = (e) => chrome.storage.local.set({ showSource: e.target.checked });
   $("fontSize").onchange = (e) => chrome.storage.local.set({ fontSize: Number(e.target.value) || 26 });
   $("serverUrl").onchange = (e) => chrome.storage.local.set({ serverUrl: e.target.value.trim() });
   $("reconnect").onclick = () => chrome.runtime.sendMessage({ type: "reconnect" }, refresh);
   $("capture").onclick = toggleCapture;
+  $("subsRetry").onclick = () => subsCommand("subs_retry", "已要求接著翻譯");
+  $("subsClear").onclick = () => {
+    if (confirm("刪掉這部影片已翻好的字幕，重新翻譯？")) subsCommand("subs_clear", "已清除，重新翻譯中");
+  };
+  $("overlayMode").onchange = (e) => chrome.runtime.sendMessage({ type: "send", msg: { type: "set_overlay", mode: e.target.value } });
   $("lang").onchange = (e) => chrome.runtime.sendMessage({ type: "send", msg: { type: "set_language", lang: e.target.value } });
   refresh();
   setInterval(refresh, 1500);
+}
+
+// 影片字幕：送給目前分頁的 content script（content.js 再轉給本機程式）
+async function subsCommand(type, okText) {
+  const tab = await activeTab();
+  try {
+    const res = await chrome.tabs.sendMessage(tab.id, { type });
+    $("subsInfo").textContent = res && res.ok ? okText : "失敗：" + ((res && res.error) || "沒有回應");
+  } catch (_) {
+    $("subsInfo").textContent = "這個分頁沒有連上（YouTube 影片頁請先按 F5 重新整理）";
+  }
 }
 
 async function activeTab() {
@@ -67,6 +81,9 @@ function refresh() {
     $("conn").textContent = s.connected ? "已連線本機服務" : "未連線（請先開啟 Orange Live Translate）";
     if (s.status && s.status.language && document.activeElement !== $("lang")) {
       $("lang").value = s.status.language;
+    }
+    if (s.status && s.status.overlay && document.activeElement !== $("overlayMode")) {
+      $("overlayMode").value = s.status.overlay;
     }
     if (s.status) {
       $("models").textContent = `辨識 ${s.status.asr_model}／翻譯 ${s.status.translate_model}` +

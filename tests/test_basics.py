@@ -68,7 +68,7 @@ def test_sakura_prompt_and_batch_fallback():
 
     class Fake(SakuraTranslator):
         def __init__(self, reply):
-            super().__init__({"model": "sakura", "opencc": "s2twp"}, {"スパチャ": "SC"})
+            super().__init__({"model": "sakura", "opencc": "s2twp"}, {"スパチャ": "超級留言"})
             self.reply = reply
             self.prompts = []
 
@@ -78,7 +78,7 @@ def test_sakura_prompt_and_batch_fallback():
 
     tr = Fake("谢谢大家的软件")
     assert tr.translate("みんなスパチャありがとう", [("前", "前文譯文")]) == "謝謝大家的軟體"
-    assert "历史翻译：前文译文" in tr.prompts[0] and "スパチャ->SC" in tr.prompts[0]
+    assert "历史翻译：前文译文" in tr.prompts[0] and "スパチャ->超级留言" in tr.prompts[0]
     # 行數不符 → 逐句翻
     assert tr.translate_batch(["一", "二"]) == ["謝謝大家的軟體", "謝謝大家的軟體"]
 
@@ -88,7 +88,7 @@ def test_only_relevant_glossary_in_prompt():
 
     class Fake(SakuraTranslator):
         def __init__(self):
-            super().__init__({"model": "sakura", "opencc": "s2twp"}, {"スパチャ": "SC", "草": "笑死"})
+            super().__init__({"model": "sakura", "opencc": "s2twp"}, {"スパチャ": "超級留言", "草": "笑死"})
             self.prompts = []
 
         def chat(self, system, user, options=None):
@@ -99,7 +99,7 @@ def test_only_relevant_glossary_in_prompt():
     tr.translate("たくさんありがとう")
     assert "草->" not in tr.prompts[-1] and "スパチャ->" not in tr.prompts[-1]
     tr.translate("スパチャありがとう")
-    assert "スパチャ->SC" in tr.prompts[-1] and "草->" not in tr.prompts[-1]
+    assert "スパチャ->超级留言" in tr.prompts[-1] and "草->" not in tr.prompts[-1]
 
 
 def test_leaked_prompt_prefix_removed():
@@ -332,6 +332,31 @@ def test_zhi_conversion_fix():
     assert fix_tw_terms("我隻是說說") == "我只是說說"
     assert fix_tw_terms("一隻有翅膀的鳥") == "一隻有翅膀的鳥"
     assert fix_tw_terms("那隻貓") == "那隻貓"
+
+
+def test_tw_fix_dalouandou():
+    from live_translator.translate.postprocess import postprocess
+
+    # OpenCC 把「大乱斗的」斷成「斗的」→「大亂斗的」（I23）
+    assert postprocess("要是我戴上明星大乱斗的手柄", "s2twp", {}) == "要是我戴上明星大亂鬥的手柄"
+    assert postprocess("北斗七星", "s2twp", {}) == "北斗七星"
+
+
+def test_tw_particles():
+    """台灣字幕寫「喔」「欸」，不寫「哦」「誒」（11-30：四組人工字幕「哦」每千字 0～0.1、「喔」1.2～11.9，我們的譯文全是「哦」）。"""
+    from live_translator.translate.postprocess import postprocess
+
+    assert postprocess("好的哦。哦哦，在睡觉呢", "s2twp", {}) == "好的喔。喔喔，在睡覺呢"
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("誒？是這樣嗎") == "欸？是這樣嗎"   # 句首的「欸」之後可能被口頭禪處理拿掉，這裡只測轉換
+
+
+def test_sakura_temperature_option():
+    from live_translator.translate.sakura import SakuraTranslator
+
+    assert SakuraTranslator({"model": "sakura"}, {}).default_options()["temperature"] == 0.1
+    assert SakuraTranslator({"model": "sakura", "sakura_temperature": 0}, {}).default_options()["temperature"] == 0.0
 
 
 def test_segmenter_splits_and_carries_fragment():
@@ -763,6 +788,21 @@ def test_glossary_hotwords_switch():
     assert glossary_hotwords({"glossary_hotwords": False}, g) == []
 
 
+def test_auto_glossary_translate_terms(tmp_path):
+    """自動詞彙表的 translate_terms：給翻譯用，但不當辨識提示詞（E77）。"""
+    from live_translator.config import glossary_hotwords, load_glossary
+
+    auto = tmp_path / "auto.yaml"
+    auto.write_text("terms:\n  白玖ウタノ: 白玖ウタノ\ntranslate_terms:\n  通訳: 口譯\n  身バレ: 身分曝光\n",
+                    encoding="utf-8")
+    g = load_glossary(None, auto)
+    assert g == {"通訳": "口譯", "身バレ": "身分曝光", "白玖ウタノ": "白玖ウタノ"}
+    assert glossary_hotwords({}, g, auto) == ["白玖ウタノ"]
+    # 使用者詞彙表把同一個詞改了譯文：以使用者為準，照常當提示詞
+    g["通訳"] = "翻譯"
+    assert glossary_hotwords({}, g, auto) == ["通訳", "白玖ウタノ"]
+
+
 def test_cer_ops_splits_error_types():
     """評分：拆成錯字／漏字／多字；剪輯字幕當答案時看「漏聽＋聽錯」(S+D)/N。"""
     import sys
@@ -775,3 +815,1066 @@ def test_cer_ops_splits_error_types():
     assert cer_ops("あいう", "あいうえお") == (0, 2, 0, 5)
     s, d, i, n = cer_ops("今日は大阪弁でしゃべってないじゃん雨", "今日は雨")
     assert (s, d) == (0, 0) and i > 0 and abs(cer("今日は大阪弁でしゃべってないじゃん雨", "今日は雨") - i / n) < 1e-9
+
+
+def test_append_meta_records_tab_title(tmp_path):
+    """錄音旁的 .meta.json 記下聽譯的分頁標題與當時的錄音秒數（夜間分析分辨主播用）。"""
+    import json
+
+    from live_translator.app import append_meta
+
+    pcm = tmp_path / "live-20261125-010000.pcm"
+    with open(pcm, "ab", buffering=0) as rec:
+        append_meta(rec, "【歌枠】テスト配信")
+        rec.write(b"\0" * 32000 * 2)          # 2 秒
+        append_meta(rec, "別の配信")
+        append_meta(rec, "")                   # 沒有標題不記
+    data = json.loads(pcm.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert [d["title"] for d in data] == ["【歌枠】テスト配信", "別の配信"]
+    assert data[0]["t"] == 0 and data[1]["t"] == 2.0
+    append_meta(None, "x")                     # 沒有錄音時不出錯
+
+
+def test_analyze_logs_finds_missed_and_katakana():
+    """夜間錄音分析：精聽有、即時沒有的句子算可能漏聽；片假名詞差一個字也要抓到。"""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning" / "nightly"))
+    from analyze_logs import align
+
+    from live_translator.refine import Line
+
+    live = [Line(0, 2, "今日はゲームをします。"), Line(10, 12, "ありがとう。"), Line(13, 14, "アオちゃん来た。")]
+    ref = [Line(0, 2, "今日はゲームをします。"), Line(4, 7, "スーパーチャットありがとうございます。"),
+           Line(10, 12, "ありがとう。"), Line(13, 14, "アオイちゃん来た。")]
+    matched, total, diffs, terms, _, _ = align(live, ref)
+    assert matched[1] == 0 and total[1] > 5          # 整句漏聽
+    assert [(t[3], t[4]) for t in terms] == [("アオ", "アオイ")]
+
+
+def test_auto_glossary_merged_user_wins(tmp_path):
+    """自動詞彙表和使用者詞彙表合併：同一個詞以使用者的為準；auto 設 false 就不讀。"""
+    from live_translator.config import load_corrections, load_glossary
+
+    user = tmp_path / "g.yaml"
+    user.write_text("terms:\n  ウタノ: 白玖歌乃\ncorrections:\n  生理券: 整理券\n", encoding="utf-8")
+    auto = tmp_path / "auto.yaml"
+    auto.write_text("terms:\n  ウタノ: 歌乃\n  スパチャ: SC\ncorrections:\n  当社費: 当社比\n  生理券: 生理劵\n",
+                    encoding="utf-8")
+    assert load_glossary(user, auto) == {"ウタノ": "白玖歌乃", "スパチャ": "SC"}
+    assert dict(load_corrections(user, auto)) == {"生理券": "整理券", "当社費": "当社比"}
+    assert load_glossary(user, False) == {"ウタノ": "白玖歌乃"}
+    assert load_glossary(None, auto) == {"ウタノ": "歌乃", "スパチャ": "SC"}
+
+
+def test_ocr_ref_line_rules():
+    """OCR 答案工具：句尾裝飾雜字去掉、被打斷的同一句合併、逐字跳出的字幕算同一句、看板（出現很多次）排除。"""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning" / "ocr_ref"))
+    from make_ref import _same_line, clean, drop_overlays, merge_repeats
+
+    assert clean("そのバイキングで…へく") == "そのバイキングで…"
+    assert clean("一連の流れが!!へ") == "一連の流れが!!"
+    assert clean("・古参の正社員") == "古参の正社員"
+    assert clean("行く") == "行く"          # 一般的「く」結尾不能去掉
+    assert _same_line("課長に", "課長に告げ口すんだわ")
+    assert not _same_line("課長の勝ちよ", "単体で強い")
+    lines = [{"start": 0.0, "end": 2.0, "text": "その人ん家遊びに", "conf": 0.9},
+             {"start": 2.5, "end": 4.0, "text": "その人ん家遊びに行った時に", "conf": 0.95},
+             {"start": 9.0, "end": 10.0, "text": "単体で強い", "conf": 0.99}]
+    merged = merge_repeats(lines)
+    assert [(m["start"], m["end"], m["text"]) for m in merged] == [
+        (0.0, 4.0, "その人ん家遊びに行った時に"), (9.0, 10.0, "単体で強い")]
+    board = [{"start": float(k * 10), "end": k * 10 + 1.0, "text": t, "conf": 0.9}
+             for k, t in enumerate(["パラレルストーリー", "ハラレルストーリー", "パラレルスト", "パラレルストーリ",
+                                    "パフレルストーリー", "課長の勝ちよ"])]
+    assert [b["text"] for b in drop_overlays(board)] == ["課長の勝ちよ"]
+
+
+def test_ocr_ref_fill_mask_and_line():
+    """綜藝字幕「淺色字＋深色描邊」：取被描邊圍住的填色；字幕那一行旁邊的小雜點、會動的區塊不收。"""
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning" / "ocr_ref"))
+    from make_ref import fill_mask, text_line
+
+    img = np.full((60, 300, 3), 90, np.uint8)            # 中等亮度背景
+    for k in range(4):                                     # 4 個「字」：深色描邊圍住白色填色
+        x = 20 + k * 50
+        img[10:50, x:x + 40] = 20
+        img[14:46, x + 4:x + 36] = 250
+    img[20:30, 260:290] = 20                               # 右邊一個會動的區塊（例：Live2D 衣服）
+    img[22:28, 262:288] = 250
+    m = fill_mask(img, "dark", 130)
+    assert m[30, 40] and not m[5, 5] and not m[12, 22]     # 填色是、背景和描邊不是
+    still = np.ones(m.shape, bool)
+    still[:, 250:] = False
+    box = text_line(m, 12, still)
+    assert box is not None
+    y0, y1, x0, x1, sel = box
+    assert 20 <= x0 <= 26 and 200 <= x1 <= 210                 # 只到第 4 個字，會動的區塊不收
+    assert not sel[:, 250:].any()
+
+
+def test_ocr_ref_fill_mask_blue_box():
+    """藍底白字（沒有描邊）：HSV 的亮度分不出來，要用灰階。"""
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning" / "ocr_ref"))
+    from make_ref import fill_mask
+
+    img = np.full((60, 200, 3), 200, np.uint8)     # 明亮的背景
+    img[5:55, 10:190] = (20, 40, 230)          # 藍色底框
+    img[15:45, 30:60] = 255                     # 白字
+    assert not fill_mask(img, "dark", 130)[30, 45]
+    assert fill_mask(img, "dark", 110, gray=True)[30, 45]
+
+
+def test_refine_stuck_spans():
+    """精聽卡住：同一句短句每 30 秒出現一次不算內容，有內容的句子之間空太久就要重聽。"""
+    from live_translator.refine import Line, stuck_spans
+
+    lines = [Line(0, 2, "今日はね"), Line(3, 5, "言ってないだっけ"), Line(6, 7, "んんん"),
+             Line(36, 37, "んんん"), Line(66, 67, "んんん"), Line(96, 100, "ねえ、もうなんか大きくなって")]
+    assert stuck_spans(lines, 110) == [(5, 96)]
+    assert stuck_spans(lines[:2] + lines[-1:], 110) == [(5, 96)]
+    assert stuck_spans([Line(0, 10, "あいうえおかきくけこ")], 25) == []
+
+
+def test_refine_stuck_spans_repeat_loop():
+    """精聽卡住的另一種樣子：同一句長句每秒重複一次。"""
+    from live_translator.refine import Line, stuck_spans
+
+    lines = [Line(0, 2, "今地下室見たらさ")] + [Line(5 + k, 6 + k, "なんかね外側もあるし") for k in range(40)] + \
+        [Line(50, 52, "反射式とか対流式とかあるんだ")]
+    assert stuck_spans(lines, 60) == [(2, 50)]
+
+
+def test_quality_hymt_context_leak():
+    """英文（Hy-MT2）把前文一起翻進來：「【背景資訊】」字樣、或譯文長度遠超過原文，都要重翻；正常長度、日文原文不算。"""
+    from live_translator.translate.quality import problems
+
+    assert problems("【背景資訊】 “心理恐怖警報！”", "that there is nothing scarier in this world") == ["leak"]
+    long_out = "他的嬰兒照片，他嬰兒照片的畫作。我觀看影片，學習如何為哈利製作自制的愛情圖騰，比如一個燈罩"
+    assert problems(long_out, "or a key ring that states the exact time of his birth.") == ["leak"]
+    assert problems("或者是一個刻有他出生確切時間的鑰匙扣。", "or a key ring that states the exact time of his birth.") == []
+    assert problems("謝謝大家今天來看直播，明天也請多多指教，晚安了各位觀眾", "ありがとう") == []
+
+
+def test_extension_outdated():
+    """舊版擴充功能（沒送版本或版本較舊）要提醒使用者重新載入（11-25：Chrome 沒重讀檔案，影片上又出現即時字幕）。"""
+    import json
+    from pathlib import Path
+
+    from live_translator.server.ws import EXTENSION_VERSION, extension_outdated
+
+    assert extension_outdated("") and extension_outdated(None)
+    assert extension_outdated("0.1.0", "0.2.0")
+    assert not extension_outdated("0.2.0", "0.2.0") and not extension_outdated("0.10.0", "0.2.0")
+    manifest = json.loads((Path(__file__).resolve().parent.parent / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert not extension_outdated(manifest["version"]), "manifest.json 的版本要和 EXTENSION_VERSION 一致或更新"
+    # 11-30 起 manifest 版本跟著 VERSION（每次發版都變）；EXTENSION_VERSION 是「最低需求」（上一行：不能比 manifest 新），
+    # 只在擴充功能行為改變時調高
+    assert EXTENSION_VERSION
+
+
+def test_capture_version():
+    """聲音連線（offscreen）不送 hello：要用訊息自帶或背景頁回報的版本，不能誤判成舊版（11-26 使用者回報）。"""
+    from live_translator.server.ws import capture_version, extension_outdated
+
+    assert capture_version("0.2.0", None, []) == "0.2.0"
+    assert capture_version(None, "0.2.0", []) == "0.2.0"
+    assert capture_version(None, None, ["", "0.1.0", "0.2.0"]) == "0.2.0"
+    assert not extension_outdated(capture_version(None, None, ["0.2.0"]), "0.2.0")
+    assert extension_outdated(capture_version(None, None, []))   # 真的舊版：哪裡都沒有版本
+
+
+def test_names_keep_placeholder():
+    """詞彙表「保留原文」的假名人名：翻譯前換成羅馬字佔位，翻完換回（Sakura 會把 ウタノ 音譯成 烏塔諾，I17）。"""
+    from live_translator.translate.names import keep_names, protect, restore, romaji
+
+    assert romaji("ウタノ") == "UTANO" and romaji("ゆに") == "YUNI" and romaji("キャッチ") == "KYACCHI"
+    g = {"ウタノ": "ウタノ", "ウタノコ": "ウタノコ（粉絲）", "白玖ウタノ": "白玖ウタノ", "配信": "直播", "スパチャ": "SC"}
+    names = keep_names(g)
+    assert [k for k, _p, _v in names] == ["ウタノコ", "ウタノ"]   # 長的在前；有漢字、譯文沒有假名的不處理
+    text, used = protect("ハロー ウタノ、ウタノコのみんな、ウタノンです", names)
+    assert text == "ハロー UTANO、UTANOKOのみんな、ウタノンです"   # 前後緊接片假名（ウタノン）不換
+    assert restore("哈囉，Utano，UTANOKO的大家", used) == "哈囉，ウタノ，ウタノコ（粉絲）的大家"
+
+
+def test_worker_partial_translation():
+    """長句還沒講完先翻暫定譯文；短句不翻；定稿後不再發暫定譯文（I17 速度）。"""
+    from live_translator.events import SubtitleEvent
+    from live_translator.translate.worker import TranslationWorker
+
+    class Fake:
+        glossary = {}
+
+        def translate(self, text, context=(), lang="ja"):
+            return "譯文" + str(len(text))
+
+    out = []
+    w = TranslationWorker(Fake(), out.append, partial_translate_s=3.0, partial_min_chars=4)
+    w.submit_partial(SubtitleEvent(1, "partial", "みじかいです", start=0.0, end=1.0, lang="ja"))
+    w._translate_partial()
+    assert out == []                                         # 不到 3 秒不翻
+    w.submit_partial(SubtitleEvent(1, "partial", "今日はね台湾のお話をします", start=0.0, end=3.5, lang="ja"))
+    w._translate_partial()
+    assert len(out) == 1 and out[0].state == "partial" and out[0].target.startswith("譯文")
+    w.submit_partial(SubtitleEvent(1, "partial", "今日はね台湾のお話をしますね", start=0.0, end=3.9, lang="ja"))
+    w._translate_partial()
+    assert len(out) == 1                                     # 只多 1 個字，不重翻
+    w.submit(SubtitleEvent(1, "final", "今日はね台湾のお話をしますよ。いっぱい", start=0.0, end=5.0, lang="ja"))
+    w.submit_partial(SubtitleEvent(1, "partial", "今日はね台湾のお話をしますよ。いっぱいいっぱい", start=0.0, end=6.0, lang="ja"))
+    w._translate_partial()
+    assert len(out) == 1                                     # 已定稿：不再發暫定譯文
+    off = TranslationWorker(Fake(), out.append)              # 預設關閉
+    off.submit_partial(SubtitleEvent(2, "partial", "今日はね台湾のお話をします", start=0.0, end=9.0, lang="ja"))
+    assert off._partial is None
+
+    # 暫定譯文另用一個模型（translate.partial_model）：暫定用小模型，定稿仍用原本的
+    class Small(Fake):
+        def translate(self, text, context=(), lang="ja"):
+            return "快譯" + str(len(text))
+
+    out2 = []
+    w2 = TranslationWorker(Fake(), out2.append, partial_translate_s=3.0, partial_min_chars=4, partial_translator=Small())
+    w2.submit_partial(SubtitleEvent(3, "partial", "今日はね台湾のお話をします", start=0.0, end=3.5, lang="ja"))
+    w2._translate_partial()
+    assert out2[-1].target.startswith("快譯")
+    assert w2._translate([SubtitleEvent(3, "final", "今日はね台湾のお話をします。", start=0, end=4, lang="ja")])[-1].target.startswith("譯文")
+
+    from live_translator.translate import build_partial_translator
+
+    assert build_partial_translator({"model": "x", "partial_model": ""}, {}) is None
+    t = build_partial_translator({"model": "x", "models": {"ja": "sakura"}, "partial_model": "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0"}, {})
+    assert type(t).__name__ == "HyMTTranslator"
+
+
+def test_overlay_partial_translation():
+    """浮動視窗：暫定譯文灰色顯示、辨識中的字更新時保留；晚到的暫定譯文不能蓋掉定稿（E75）。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.config import load_config
+    from live_translator.events import SubtitleEvent as E
+    from live_translator.overlay.window import OverlayWindow
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    w = OverlayWindow(load_config().overlay)
+
+    def rows():
+        return [(s.text(), t.text() if not t.isHidden() else "") for s, t in w.labels if not s.isHidden()]
+
+    w._on_event(E(1, "partial", "今日はね台湾のお話を", "今天要聊台灣的事", 0, 3.5))
+    w._on_event(E(1, "partial", "今日はね台湾のお話をします", start=0, end=4.0))
+    assert rows() == [("今日はね台湾のお話をします", "今天要聊台灣的事")]
+    w._on_event(E(1, "final", "今日はね台湾のお話をします。", start=0, end=4.2))
+    w._on_event(E(1, "partial", "今日はね台湾のお話", "晚到的暫定", 0, 3.9))
+    assert rows() == [("今日はね台湾のお話をします。", "…")]
+    w._on_event(E(1, "translated", "今日はね台湾のお話をします。", "今天來聊台灣的事。", 0, 4.2))
+    assert rows() == [("今日はね台湾のお話をします。", "今天來聊台灣的事。")]
+
+
+def test_video_subs_stop_when_switched(monkeypatch):
+    """換影片後，前一部還在翻的影片字幕要停掉，新影片才不用排隊等（11-26 使用者回報：3130 句的直播翻到一半，換影片一直沒字幕）。"""
+    import asyncio
+    import json
+
+    import live_translator.subtitles.youtube as yt
+    from live_translator.server.ws import WSServer
+
+    calls = []
+
+    def fake_translate_video(vid, translator, model_name, on_progress=None, use_cache=True, position=None):
+        calls.append(vid)
+        for i in range(1, 101):
+            if vid == "AAAAAAAAAAA" and i == 3:
+                srv._want_video[ws] = "BBBBBBBBBBB"   # 使用者換影片
+            on_progress(i, 100, [])
+        return []
+
+    monkeypatch.setattr(yt, "translate_video", fake_translate_video)
+
+    class FakeWS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, data):
+            self.sent.append(json.loads(data))
+
+    srv = WSServer("127.0.0.1", 0, lambda: {}, translator=object(), model_name="m")
+    ws = FakeWS()
+
+    async def run():
+        srv.loop = asyncio.get_running_loop()
+        srv._want_video[ws] = "AAAAAAAAAAA"
+        await srv._load_video(ws, "AAAAAAAAAAA")
+        await srv._load_video(ws, "BBBBBBBBBBB")
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    done = [m for m in ws.sent if m.get("type") == "video_cues"]
+    assert calls == ["AAAAAAAAAAA", "BBBBBBBBBBB"]
+    assert max(m["done"] for m in done if m["video_id"] == "BBBBBBBBBBB")   # 新影片翻完
+    assert not any(m["done"] for m in done if m["video_id"] == "AAAAAAAAAAA")   # 舊的中途停了
+    assert len([m for m in done if m["video_id"] == "AAAAAAAAAAA"]) == 2
+
+
+def test_video_subs_resume_and_seek(tmp_path, monkeypatch):
+    """影片字幕：從播放位置開始翻、翻到一半的進度存起來下次接著翻、模型出錯不整部放棄（11-26 使用者要求）。"""
+    import live_translator.subtitles.youtube as yt
+    from live_translator.subtitles.formats import Cue
+
+    monkeypatch.setattr(yt, "CACHE_DIR", tmp_path)
+    cues = [Cue(float(i), float(i) + 1, f"句{i}") for i in range(10)]
+    monkeypatch.setattr(yt, "fetch_subtitles", lambda vid: ([Cue(c.start, c.end, c.source) for c in cues], "ja-orig", False, "ja"))
+
+    # 從第 6 秒開始翻，翻到最後再回頭補前面
+    assert yt.batch_order(cues, 2, 6.5) == [6, 8, 0, 2, 4]
+    assert yt.batch_order(cues, 2, None) == [0, 2, 4, 6, 8]
+
+    order = []
+
+    class Tr:
+        def translate_batch(self, lines, ctx, lang):
+            order.append(lines[0])
+            if lines[0] == "句4":
+                raise RuntimeError("Ollama 500")
+            return [ln + "譯" for ln in lines]
+
+        def translate(self, line, ctx, lang):
+            if line == "句4":
+                raise RuntimeError("Ollama 500")
+            return line + "單"
+
+    class Stop(Exception):
+        pass
+
+    def stop_after_two(done, total, chunk):
+        if done >= 4:
+            raise Stop
+
+    try:
+        yt.translate_video("AAAAAAAAAAA", Tr(), "m", on_progress=stop_after_two, position=lambda: 6.5, batch_size=2)
+    except Stop:
+        pass
+    assert order == ["句6", "句8"]   # 從播放位置開始
+    data = yt._read_cache("AAAAAAAAAAA", "m")
+    assert data["complete"] is False and sum(1 for c in data["cues"] if c["target"]) == 4   # 中途停下也有存
+
+    got = []
+    out = yt.translate_video("AAAAAAAAAAA", Tr(), "m", on_progress=lambda d, t, ch: got.append(d), batch_size=2)
+    assert got[0] == 4   # 一開始先送已翻好的
+    assert [c.target for c in out][:6] == ["句0譯", "句1譯", "句2譯", "句3譯", "", "句5單"]   # 句4 失敗跳過，其他照翻
+    assert yt._read_cache("AAAAAAAAAAA", "m")["complete"] is False   # 有沒翻成功的，下次再補
+    assert yt.load_cache("AAAAAAAAAAA", "m") is None
+    assert yt.clear_cache("AAAAAAAAAAA", "m") and yt._read_cache("AAAAAAAAAAA", "m") is None
+
+
+def test_sakura_strip_prompt_leak():
+    """Sakura 偶爾把提示詞接在譯文後面，要切掉（11-26 使用者回報）。"""
+    from live_translator.translate.sakura import strip_leak
+
+    assert strip_leak("毕竟有可能会变成这样嘛。[笑] 参考以下术语表（可为空，格式为src->dst #备注）： 事故") == "毕竟有可能会变成这样嘛。"
+    assert strip_leak("参考以下术语表（可为空，格式为src->dst #备注）：") == ""
+    assert strip_leak("[笑]真好笑") == "[笑]真好笑" and strip_leak("谢谢大家") == "谢谢大家"
+
+
+
+def test_video_subs_empty_translation_is_done(tmp_path, monkeypatch):
+    """只有「。」「あの」的句子翻出來是空的：算翻好，不要每次「繼續翻譯」都重翻、一直顯示沒翻成功（11-26 使用者回報）。"""
+    import live_translator.subtitles.youtube as yt
+    from live_translator.subtitles.formats import Cue
+
+    monkeypatch.setattr(yt, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(yt, "fetch_subtitles", lambda vid: ([Cue(0, 1, "こんにちは"), Cue(1, 2, "。"), Cue(2, 3, "あの")], "ja-orig", False, "ja"))
+    calls = []
+
+    class Tr:
+        def translate_batch(self, lines, ctx, lang):
+            calls.append(list(lines))
+            return ["你好" if ln == "こんにちは" else "" for ln in lines]
+
+    got = []
+    yt.translate_video("AAAAAAAAAAA", Tr(), "m", on_progress=lambda d, t, ch: got.append((d, t)))
+    assert got[-1] == (3, 3) and yt._read_cache("AAAAAAAAAAA", "m")["complete"] is True
+    yt.translate_video("AAAAAAAAAAA", Tr(), "m")
+    assert len(calls) == 1   # 第二次直接用快取，不重翻
+
+
+def test_overlay_visibility_modes():
+    """桌面字幕視窗：預設只在聽譯時顯示（只看影片字幕翻譯時不擋畫面，11-26 使用者要求）。"""
+    from live_translator.overlay.window import VISIBILITY, should_show
+
+    assert set(VISIBILITY) == {"auto", "always", "hidden"}
+    assert should_show("auto", None) and should_show("auto", True) and not should_show("auto", False)
+    assert should_show("always", False) and not should_show("hidden", True)
+    # 沒人說話（idle）：auto 先藏、always 照常顯示（11-30，參考知了 Cicada）
+    assert not should_show("auto", True, idle=True) and should_show("always", True, idle=True)
+
+
+def test_overlay_idle_hide_and_hover():
+    """浮動視窗：聽譯中一段時間沒有字幕就藏起來，新字幕進來再出現；看舊字幕時不藏。滑鼠移上去變淡的設定值有讀到。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.config import load_config
+    from live_translator.events import SubtitleEvent as E
+    from live_translator.overlay.window import OverlayWindow, set_capture_hidden
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    cfg = load_config().overlay
+    w = OverlayWindow(cfg)
+    w.visibility, w.idle_hide_sec = "auto", 8   # 不經過選單切換，避免寫進使用者的設定
+    w._on_listening(True)
+    assert w.should_show() and w._idle_timer.isActive()
+    w._on_idle()
+    assert w.idle and not w.should_show()
+    w._on_event(E(1, "partial", "こんにちは", start=0, end=1))
+    assert not w.idle and w.should_show()
+    w.scroll = 1   # 正在看舊字幕：時間到也不藏
+    w._on_idle()
+    assert not w.idle
+    assert w.hover_opacity == float(cfg.get("hover_opacity", 0.25)) < 1
+    assert set_capture_hidden(0, True) is False   # 沒有視窗代號時不會出錯
+
+
+def test_records_viewer(tmp_path):
+    """直播紀錄：列出每一場（.refined 不算）、依時間找分頁標題、匯出、點句子找播放位置；介面能建立、切換顯示（11-30）。"""
+    import json
+    import os
+
+    from live_translator.overlay.records import (clean_title, export_text, line_at, list_sessions,
+                                                 title_at)
+    from live_translator.refine import read_live_srt
+
+    srt = tmp_path / "live-20261130-120000.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:03,000\n大家好\nこんにちは\n\n"
+                   "2\n00:01:05,000 --> 00:01:08,500\n謝謝\nありがとう\n\n", encoding="utf-8")
+    (tmp_path / "live-20261130-120000.refined.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n精聽\n\n", encoding="utf-8")
+    (tmp_path / "live-20261130-120000.pcm").write_bytes(b"\0" * 32000)
+    (tmp_path / "live-20261130-120000.meta.json").write_text(json.dumps(
+        [{"t": 0, "title": "(4) 【歌枠】歌回 - YouTube"}, {"t": 60, "title": "雜談"}], ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "live-20261129-090000.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n舊的\n古い\n\n", encoding="utf-8")
+
+    ss = list_sessions(tmp_path)
+    assert [s.srt.name for s in ss] == ["live-20261130-120000.srt", "live-20261129-090000.srt"]
+    assert ss[0].pcm is not None and ss[1].pcm is None and ss[0].count == 2 and ss[0].duration == 68.5
+    assert clean_title("(4) 【歌枠】歌回 - YouTube") == "【歌枠】歌回"
+    assert title_at(ss[0].titles, 10) == "【歌枠】歌回" and title_at(ss[0].titles, 70) == "雜談"
+    lines = read_live_srt(srt)
+    assert line_at(lines, 0.5) == -1 and line_at(lines, 2) == 0 and line_at(lines, 30) == 0 and line_at(lines, 66) == 1
+    assert "大家好\nこんにちは" in export_text(lines, "both", "srt")
+    assert "こんにちは" not in export_text(lines, "target", "srt")
+    assert export_text(lines, "source", "txt").startswith("[00:01] こんにちは")
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.overlay.records import RecordsWindow
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    w = RecordsWindow(tmp_path)
+    assert w.session_list.count() == 2
+    assert w.btn_refined.isChecked() and len(w.rows) == 1   # 有精聽版：先顯示精聽版
+    assert w.btn_refine.isHidden()                          # 已經精聽過，不再顯示「精聽這一場」
+    w.btn_refined.setChecked(False)                         # 切回即時字幕
+    assert len(w.rows) == 2
+    assert w.line_list.count() == 4          # 兩句＋兩個影片標題列
+    w.session_list.setCurrentRow(1)          # 沒有錄音的場次：不能精聽
+    assert w.btn_refine.isHidden() and w.btn_refined.isHidden()
+    w.mode = "target"                        # 不經過按鈕，避免寫進使用者的設定
+    w._render()
+    assert len(w.rows) == 1                  # 第二場只有一句
+    w.player.stop()
+
+
+def test_onboarding(tmp_path):
+    """第一次使用的引導：沒看過、沒有紀錄才出現；連線、聽譯、第一句字幕依序打勾；可以前後切換頁面（11-30）。"""
+    import os
+
+    from live_translator.overlay.onboarding import STEPS, should_onboard, step_checks
+
+    assert should_onboard({}, tmp_path)
+    assert not should_onboard({"onboarded": True}, tmp_path)
+    (tmp_path / "live-20261130-120000.srt").write_text("", encoding="utf-8")
+    assert not should_onboard({}, tmp_path)                 # 舊使用者（已有紀錄）不打擾
+    assert step_checks({}, False, False) == {"loaded": False, "extension": False, "capturing": False, "subtitle": False}
+    assert all(step_checks({"live": True, "capturing": True}, True, True).values())
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.events import SubtitleEvent as E
+    from live_translator.overlay.onboarding import OnboardingWindow
+
+    app = QApplication.instance() or QApplication([])
+    st, done = {"live": True}, []
+    w = OnboardingWindow(lambda: st, lambda: False, overlay=None, on_done=lambda: done.append(1))
+    assert w.pages.count() == len(STEPS) and not w.btn_back.isVisible()
+    assert w.checks["loaded"].text().startswith("√") and w.checks["extension"].text().startswith("○")
+    w.push(E(1, "translated", "こんにちは", "你好", 0, 1))
+    app.processEvents()
+    assert w.got_subtitle and w.prev_tgt.text() == "你好" and w.checks["subtitle"].text().startswith("√")
+    for _ in range(len(STEPS)):
+        w._next()
+    assert done == [1]                                       # 最後一頁按「完成」
+
+
+def test_version_and_update_check(tmp_path, monkeypatch):
+    """版本號只有一個（VERSION＝擴充功能＝程式）；檢查新版：repo 空白不查、一天只查一次、比較版本（11-30）。"""
+    import json
+
+    import live_translator
+    import live_translator.user_state as us
+    from live_translator.config import ROOT
+    from live_translator.updates import check_in_background, due_today, is_newer, parse_version
+
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert live_translator.__version__ == version
+    assert json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"] == version
+
+    assert parse_version("v0.3.10") == (0, 3, 10) and parse_version("0.3.0-beta") == (0, 3, 0)
+    assert is_newer("v0.4.0", "0.3.9") and is_newer("0.3.10", "0.3.9")
+    assert not is_newer("0.3.0", "0.3.0") and not is_newer("", "0.3.0") and not is_newer("latest", "0.3.0")
+    assert due_today({}, "2026-11-30") and not due_today({"update_checked": "2026-11-30"}, "2026-11-30")
+
+    monkeypatch.setattr(us, "PATH", tmp_path / "user_state.json")   # 不動使用者的 user_state.json
+    calls, got = [], []
+
+    def fake(repo):
+        calls.append(repo)
+        return "v99.0.0", "https://example.invalid/release"
+
+    assert check_in_background({"check": True, "repo": ""}, got.append, fake) is None
+    assert check_in_background({"check": False, "repo": "a/b"}, got.append, fake) is None
+    t = check_in_background({"check": True, "repo": "a/b"}, lambda v, u: got.append((v, u)), fake)
+    t.join(5)
+    assert calls == ["a/b"] and got == [("99.0.0", "https://example.invalid/release")]
+    assert check_in_background({"check": True, "repo": "a/b"}, got.append, fake) is None   # 今天查過了
+
+
+def test_trim_ollama_log(tmp_path, monkeypatch):
+    """Ollama 的紀錄檔超過上限就清空（server.log 清成 0、舊的刪掉），沒超過不動（11-26：長到 3.6GB）。"""
+    import live_translator.translate.ollama as ol
+
+    (tmp_path / "server.log").write_bytes(b"x" * 3000)
+    (tmp_path / "server-1.log").write_bytes(b"x" * 3000)
+    (tmp_path / "small.log").write_bytes(b"x" * 10)
+    monkeypatch.setattr(ol, "ollama_log_files", lambda: sorted(tmp_path.glob("server*.log")))
+    assert ol.trim_ollama_log(0) == 0 and (tmp_path / "server.log").stat().st_size == 3000   # 0＝不清
+    assert ol.trim_ollama_log(1) == 0   # 1MB 上限：還沒超過
+    assert ol.trim_ollama_log(0.001) == 6000
+    assert (tmp_path / "server.log").stat().st_size == 0 and not (tmp_path / "server-1.log").exists()
+    assert (tmp_path / "small.log").exists()
+
+
+def test_housekeeping_prune(tmp_path):
+    """會一直產生的檔案要有上限：只留最新幾個、總大小不超過上限（11-26 使用者要求）。"""
+    import os
+    import time
+
+    from live_translator.housekeeping import prune
+
+    for i in range(5):
+        p = tmp_path / f"live-{i}.srt"
+        p.write_bytes(b"x" * 1024 * 400)
+        os.utime(p, (time.time() + i, time.time() + i))   # 編號越大越新
+    (tmp_path / "keep.txt").write_text("別的檔案不動")
+    removed = prune(tmp_path, "live-*.srt", keep=3)
+    assert sorted(p.name for p in removed) == ["live-0.srt", "live-1.srt"]
+    removed = prune(tmp_path, "live-*.srt", max_mb=0.9)   # 每個 0.39MB：只留得下 2 個
+    assert [p.name for p in removed] == ["live-2.srt"] and (tmp_path / "keep.txt").exists()
+    assert prune(tmp_path / "沒有這個資料夾", "*") == []
+
+
+def test_strip_sound_tags(tmp_path, monkeypatch):
+    """YouTube 自動字幕的 [音楽]、[笑い] 這類聲音標記翻譯前拿掉；舊快取裡有標記的句子自動重翻（11-26 使用者回報「大家在[音樂]上」）。"""
+    import live_translator.subtitles.youtube as yt
+    from live_translator.subtitles.formats import Cue
+
+    out = yt.strip_sound_tags([Cue(0, 1, "[音楽]"), Cue(1, 2, "みんな[音楽]も、ま、失礼の", "舊譯"), Cue(2, 3, "say [Music] hi"),
+                               Cue(3, 4, "[1]番目", "第一"), Cue(4, 5, "ありがとう", "謝謝")])
+    assert [c.source for c in out] == ["みんなも、ま、失礼の", "say hi", "[1]番目", "ありがとう"]
+    assert [c.target for c in out] == ["", "", "第一", "謝謝"]   # 改到的句子要重翻，其他保留
+
+    monkeypatch.setattr(yt, "CACHE_DIR", tmp_path)
+    yt.save_cache("AAAAAAAAAAA", "m", [Cue(0, 1, "[音楽]", "[音樂]"), Cue(1, 2, "ライブ[笑い]です", "是Live[笑]"),
+                                       Cue(2, 3, "どうも", "你好")], "ja-orig", "ja", complete=True)
+
+    class Tr:
+        def translate_batch(self, lines, ctx, lang):
+            return ["譯" + ln for ln in lines]
+
+    cues = yt.translate_video("AAAAAAAAAAA", Tr(), "m")
+    assert [(c.source, c.target) for c in cues] == [("ライブです", "譯ライブです"), ("どうも", "你好")]
+
+
+def test_digits_not_glued():
+    """數字和數字之間的聲音標記拿掉、碎片合併後不能黏成一個數（11-29 使用者：「10[鼻息]」＋「13万」→「1013萬次」）。"""
+    import live_translator.subtitles.youtube as yt
+    from live_translator.subtitles.formats import Cue, join_text
+
+    out = yt.strip_sound_tags([Cue(0, 1, "10[鼻息]13万"), Cue(1, 2, "10 [sniff] 13"), Cue(2, 3, "10[鼻息]")])
+    assert [c.source for c in out] == ["10、13万", "10, 13", "10"]
+    assert merge_short([Cue(0, 0.5, "10"), Cue(0.5, 2, "13万、いっぱい聞いてくれて")])[0].source == "10、13万、いっぱい聞いてくれて"
+    assert join_text("第2", "回") == "第2回" and join_text("１", "２") == "１、２" and join_text("1", "2", " ") == "1 2"
+
+
+def test_zh_fillers_punctuation():
+    """句尾的「嗯。」拿掉後不能剩「。。」；拉長音的強調（超——級）不能變成「超，級」（I23）。"""
+    from live_translator.translate.fillers import strip_zh_fillers
+
+    assert strip_zh_fillers("按照劇本輸掉吧。嗯。") == "按照劇本輸掉吧。"
+    assert strip_zh_fillers("我超——級大獲全勝了。") == "我超級大獲全勝了。"
+    assert strip_zh_fillers("好——厲害！") == "好厲害！"
+    assert strip_zh_fillers("我想——算了。") == "我想，算了。"   # 一般的停頓照舊換成逗號
+
+
+def test_cached_subs_get_punctuation_fix(tmp_path, monkeypatch):
+    """舊的影片字幕快取裡已經翻好的「吧。。」，載入時就修好，不用重翻（I23）。"""
+    import live_translator.subtitles.youtube as yt
+    from live_translator.subtitles.formats import Cue
+
+    monkeypatch.setattr(yt, "CACHE_DIR", tmp_path)
+    yt.save_cache("AAAAAAAAAAA", "m", [Cue(0, 1, "スマブラをつけて。うん。", "我開啟了明星大亂鬥。。")], "ja-orig", "ja")
+    cues = yt.translate_video("AAAAAAAAAAA", object(), "m")
+    assert cues[0].target == "我開啟了明星大亂鬥。"
+
+
+def test_resegment_cues():
+    """E87：自動字幕句號後面帶的下一句開頭（「それ。だっ」「て給食の…」）移到下一句，避免「畢竟」被拆成兩半。"""
+    from live_translator.subtitles.formats import Cue
+    from live_translator.subtitles.youtube import resegment_cues
+
+    out = resegment_cues([Cue(0, 2, "いや、嬉しいな、それ。だっ"), Cue(2, 4, "て給食のミルメイク。"),
+                          Cue(9, 10, "はい。おわり"), Cue(12, 13, "長い。これは移さないくらい長い尻尾です"), Cue(13, 14, "次")])   # 下一句隔太久、尾巴太長都不移)
+    assert [c.source for c in out] == ["いや、嬉しいな、それ。", "だって給食のミルメイク。", "はい。おわり",
+                                       "長い。これは移さないくらい長い尻尾です", "次"]
+
+
+def test_ollama_repeat_limit_retry():
+    """模型一直重複同一個字時，Ollama 回 500「token repeat limit reached」：提高重複懲罰、換種子重試一次（11-26 查到的影片字幕中斷原因）。"""
+    import httpx
+
+    from live_translator.translate.ollama import OllamaTranslator
+
+    sent = []
+
+    def handler(request):
+        body = __import__("json").loads(request.content)
+        sent.append(body["options"])
+        if len(sent) == 1:
+            return httpx.Response(500, json={"error": "prediction aborted, token repeat limit reached"})
+        return httpx.Response(200, json={"message": {"content": "沒有沒有沒有"}})
+
+    tr = OllamaTranslator({"model": "m", "opencc": "s2twp"}, {})
+    tr.client = httpx.Client(transport=httpx.MockTransport(handler))
+    tr._supports_think = False
+    assert tr.chat("系統", "ないないないない") == "沒有沒有沒有"
+    assert len(sent) == 2 and sent[1]["repeat_penalty"] > sent[0].get("repeat_penalty", 1.0) and sent[1]["seed"] != sent[0]["seed"]
+
+    def bad(request):
+        return httpx.Response(500, json={"error": "model crashed"})
+    tr.client = httpx.Client(transport=httpx.MockTransport(bad))
+    try:
+        tr.chat("系統", "x")
+        raise AssertionError("其他錯誤要照樣丟出")
+    except httpx.HTTPStatusError as e:
+        assert "model crashed" in str(e)
+
+
+def test_merge_sentences_default():
+    """E88（11-26 採用）：自動字幕還沒講完的句子接到下一句再翻；停頓太久或太長就不接。"""
+    from live_translator.subtitles.formats import Cue
+    from live_translator.subtitles import youtube as yt
+
+    out = yt.merge_sentences([Cue(0, 1, "ぜひライブ前に"), Cue(1.2, 2, "覚えてね。"), Cue(5, 6, "次は"), Cue(6.1, 7, "これ")])
+    assert [c.source for c in out] == ["ぜひライブ前に覚えてね。", "次はこれ"] and out[0].end == 2
+    assert [c.source for c in yt.merge_sentences([Cue(0, 1, "あ"), Cue(3, 4, "い")])] == ["あ", "い"]   # 停頓太久
+    assert yt.RESEGMENT == "sentence"
+
+
+def test_filter_train_keeps_only_verified_lines():
+    """訓練資料過濾：精聽句子和 OCR 大致一致才收，小差異改成 OCR 的寫法；講的不一樣的句子不收（11-27）。"""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning" / "ocr_ref"))
+    import filter_train as ft
+
+    ocr = [{"start": 0.0, "end": 2.0, "text": "今日はいい天気ですね"},
+           {"start": 2.5, "end": 4.0, "text": "白上フブキですよろしくお願いします"},
+           {"start": 20.0, "end": 22.0, "text": "ラーメン食べました"}]
+    whisper = [{"start": 0.1, "end": 2.0, "source": "今日はいい天気ですね。"},
+               {"start": 2.4, "end": 4.0, "source": "白神吹雪です。よろしくお願いします。"},   # 人名聽錯 → 用 OCR 改
+               {"start": 8.0, "end": 9.0, "source": "全然関係ない話をしてる"},   # 字幕沒收 → 不要
+               {"start": 20.0, "end": 22.0, "source": "ラーメン食べました!"}]
+    segs = ft.build_segments(ocr, whisper)
+    assert [s["text"] for s in segs] == ["今日はいい天気ですね。白上フブキです。よろしくお願いします。", "ラーメン食べました!"]
+    assert segs[0]["fixes"] == 1 and segs[0]["start"] == 0.0 and segs[0]["end"] == 4.2
+
+
+def test_sakura_title_context():
+    """直播標題當翻譯背景（B2）：開啟時放進 Sakura 的前文區；關閉時提示詞和原本完全相同。"""
+    from live_translator.translate.base import clean_title
+    from live_translator.translate.sakura import SakuraTranslator
+
+    assert clean_title("(3) 【雑談】チルくおはなし！ #ホロライブ #アソビまわり隊 - YouTube") == "【雑談】チルくおはなし！"
+    off = SakuraTranslator({"model": "sakura", "base_url": "http://127.0.0.1:1"}, {})
+    on = SakuraTranslator({"model": "sakura", "base_url": "http://127.0.0.1:1", "title_context": True}, {})
+    for t in (off, on):
+        t.set_topic("【雑談】チルくおはなし！ - YouTube")
+    ctx = [("こんにちは", "你好")]
+    assert "直播标题" not in off._prompt(["テスト"], ctx)
+    assert off._prompt(["テスト"], ()).startswith("参考以下术语表")
+    p = on._prompt(["テスト"], ctx)
+    assert p.startswith("历史翻译：（直播标题：【雑談】チルくおはなし！）\n你好")
+    assert on._prompt(["テスト"], ()).startswith("历史翻译：（直播标题：")
+    on.set_topic("")
+    assert on._prompt(["テスト"], ()).startswith("参考以下术语表")
+
+
+
+def test_build_engine_cohere(monkeypatch):
+    """asr.engine: cohere 會建立 Cohere Transcribe 引擎，並出現在選單清單（11-28 A2）。"""
+    import live_translator.asr.cohere as co
+    from live_translator.asr import streamer
+
+    class Fake:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+    monkeypatch.setattr(co, "CohereEngine", Fake)
+    eng = streamer.build_engine({"engine": "cohere"})
+    assert isinstance(eng, Fake)
+    assert "cohere" in streamer.ENGINES
+
+    import importlib
+    real = importlib.reload(co).CohereEngine
+    for name in ("transcribe", "detect", "set_language", "add_hotwords", "close"):
+        assert callable(getattr(real, name))
+
+
+def test_run_cases_warmup_offset():
+    """長時間串流模式（run_cases --warmup）：暖身錄音＋1 秒靜音接在案例前，回傳案例開始的秒數（11-28）。"""
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    import run_cases as rc
+
+    case = np.ones(16000 * 2, np.float32)
+    same, off0 = rc.with_warmup(case, np.zeros(0, np.float32))
+    assert off0 == 0.0 and same is case
+    joined, off = rc.with_warmup(case, np.full(16000 * 3, 0.5, np.float32))
+    assert off == 4.0 and joined.size == 16000 * 6
+    assert joined[16000 * 3:16000 * 4].max() == 0.0 and joined[-1] == 1.0
+
+
+def test_katakana_terms(tmp_path):
+    """片假名詞候選（E99 後續）：讀即時字幕 .srt，排除詞彙表的詞、常見外來語、笑聲，計算次數。"""
+    import sys as _sys
+    from pathlib import Path
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    import katakana_terms as kt
+
+    srt = tmp_path / "live.srt"
+    rows = ["1", "00:00:00,000 --> 00:00:02,000", "吉歐蓋沙", "ジオゲッサーで遊ぶ、フフフ", "",
+            "2", "00:00:02,000 --> 00:00:04,000", "嗶啪斯", "ビーパスとジオゲッサーとライブ", ""]
+    srt.write_text(chr(10).join(rows), encoding="utf-8")
+    assert kt.parse_srt(srt)[0] == ("ジオゲッサーで遊ぶ、フフフ", "吉歐蓋沙")
+    counts, example = kt.collect([srt], {"ビーパス"})
+    assert counts == {"ジオゲッサー": 2}
+    assert example["ジオゲッサー"][1] == "吉歐蓋沙"
+
+
+def test_title_hotwords_swap_on_title_change(tmp_path):
+    """E105：標題提到的成員名字加進辨識提示詞，換標題時拿掉上一位的，原本的提示詞保留。"""
+    from live_translator.asr.title_names import TitleHotwords, load_members, title_hotwords
+
+    f = tmp_path / "auto.yaml"
+    f.write_text(chr(10).join(["members:", "  獅白ぼたん: {match: [獅白牡丹], hotwords: [ぼたん]}",
+                                "  雪花ラミィ: {match: [雪花菈米], hotwords: [ラミィ]}"]), encoding="utf-8")
+    m = load_members(str(f))
+    assert title_hotwords("大獅…【獅白牡丹】【hololive精華】", m) == ["獅白ぼたん", "ぼたん"]
+    assert title_hotwords("【歌枠】#ウタノライブ", m) == []
+
+    class Eng:
+        hotwords = {"ja": "白玖ウタノ"}
+
+    e, thw = Eng(), TitleHotwords(m)
+    thw.apply(e, "【雑談】【獅白ぼたん/ホロライブ】")
+    assert e.hotwords["ja"] == "白玖ウタノ 獅白ぼたん ぼたん"
+    thw.apply(e, "【雪花菈米】")
+    assert e.hotwords["ja"] == "白玖ウタノ 雪花ラミィ ラミィ"
+    thw.apply(e, "")
+    assert e.hotwords["ja"] == "白玖ウタノ"
+    assert TitleHotwords(m).apply(object(), "【獅白牡丹】") == []   # 沒有 hotwords 的引擎直接略過
+
+
+def test_screen_change_gate_and_tracker():
+    """畫面翻譯：字還在打就等、停下來才讀；同一句不重翻；半句接成整句時改翻整句；沒有假名不翻。"""
+    import numpy as np
+
+    from live_translator.screen.reader import ChangeGate, TextTracker
+
+    g = ChangeGate(settle=0.3, max_wait=1.5)
+    a, b = np.zeros((10, 10), np.float32), np.full((10, 10), 50, np.float32)
+    assert not g.feed(a, 0.0)            # 第一張：先等
+    assert not g.feed(a, 0.2)            # 還沒停夠久
+    assert g.feed(a, 0.35)               # 停 0.35 秒：讀
+    assert not g.feed(a, 0.6)            # 沒變：不再讀
+    assert not g.feed(b, 0.8) and not g.feed(b, 1.0)
+    assert g.feed(b, 1.2)                # 換了一句、停下來：讀
+    g.feed(a, 1.4)
+    assert not g.feed(b, 1.5) and not g.feed(b, 1.9)   # 閃一下又回到剛讀過的畫面：不讀
+    # 背景一直在動：最多等 max_wait 就硬讀
+    g2, t, hits = ChangeGate(settle=0.3, max_wait=1.5), 0.0, []
+    for k in range(20):
+        if g2.feed(np.full((10, 10), k * 20 % 200, np.float32), t):
+            hits.append(t)
+        t += 0.25
+    assert hits and hits[0] == 1.5 and len(hits) >= 2
+    # 大對話框裡只多打了幾個字也要算「變了」；字在打（小範圍變化）時等到打完才讀，不會先讀半句
+    g3, box, hits = ChangeGate(settle=0.3, max_wait=1.5, typing_wait=6.0), np.zeros((60, 320), np.float32), []
+    for k in range(12):   # 3 秒內一直在打字
+        box = box.copy()
+        box[10:20, k * 20:k * 20 + 16] = 255
+        if g3.feed(box, k * 0.25):
+            hits.append(k * 0.25)
+    for k in range(12, 16):
+        if g3.feed(box, k * 0.25):
+            hits.append(k * 0.25)
+    assert hits == [3.25]
+
+    tr = TextTracker()
+    assert tr.update("今日はどこに行こうか", 0) == "new"
+    assert tr.update("今日はどこに行こうか?", 0.5) is None         # 只差標點
+    assert tr.update("今日はどこに行こラか", 0.7) is None          # OCR 差一個字
+    assert tr.update("今日はどこに行こうか?駅前に新しいカフェが", 1.0) == "extend"
+    assert tr.update("お前だけは絶対に守ってみせる", 2.0) == "new"
+    assert tr.update("我已經決定了", 3.0) is None                  # 沒有假名（例：讀到自己的中文字幕）
+    assert tr.update("3", 3.0) is None
+    assert tr.update("駅前に新しいカフェができた", 20.0) == "new"
+
+
+def test_screen_ocr_helpers():
+    """畫面翻譯：行的閱讀順序、太長的行在字的空隙切段、邏輯座標和實體像素互換。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import ink_profile, order_lines, post, split_long
+
+    boxes = [(300, 52, 500, 90), (60, 50, 280, 88), (60, 110, 800, 150)]
+    assert order_lines(boxes) == [(60, 50, 280, 88), (300, 52, 500, 90), (60, 110, 800, 150)]
+    # 白字黑底：每 30 像素一個「字」（寬 18），中間 12 像素空隙
+    img = np.zeros((30, 600), np.uint8)
+    for x in range(0, 600, 30):
+        img[8:22, x + 6:x + 24] = 255
+    prof = ink_profile(img)
+    assert prof[0] == 0 and prof[10] > 0
+    parts = split_long(img, ratio=4.0)
+    assert len(parts) == 5 and sum(p.shape[1] for p in parts) == 600
+    cut = 0
+    for p in parts[:-1]:
+        cut += p.shape[1]
+        assert ink_profile(img)[cut] == 0          # 切在空隙，不會切到字
+    assert len(split_long(img[:, :100])) == 1
+    assert post("今日 は . . . ？") == "今日は…?"
+
+
+def test_screen_region_coordinates():
+    from PySide6.QtCore import QPoint, QRect
+
+    from live_translator.overlay.region import to_logical, to_physical
+
+    # 第二個螢幕在右邊、顯示比例 150%：邏輯 (100,50,200,40) → 實體
+    origin = (2560, 0, 3840, 2160)
+    phys = to_physical(QRect(100, 50, 200, 40), origin, 1.5)
+    assert phys == (2710, 75, 300, 60)
+    back = to_logical(phys, origin, 1.5, QPoint(2560, 0))
+    assert (back.x(), back.y(), back.width(), back.height()) == (2660, 50, 200, 40)
+
+
+def test_screen_reader_step():
+    """畫面翻譯主迴圈（假的截圖、假的讀字）：一句只送一次；信心太低不送；暫停時不讀。"""
+    import numpy as np
+
+    from live_translator.screen.reader import ScreenReader
+
+    frames = {"img": np.zeros((40, 200, 3), np.uint8)}
+    texts = {"t": ("今日はどこに行こうか", 0.95)}
+    reads = []
+
+    class FakeOcr:
+        def read(self, img, ratio=4.0):
+            reads.append(1)
+            return texts["t"][0], texts["t"][1], 1
+
+    got = []
+    r = ScreenReader((0, 0, 200, 40), lambda t, k: got.append((t, k)), {"settle": 0.3},
+                     grab_fn=lambda rect: frames["img"], ocr_factory=FakeOcr)
+    r.load()
+    for i in range(6):
+        r.step(i * 0.25)
+    assert got == [("今日はどこに行こうか", "new")] and len(reads) == 1
+    frames["img"] = np.full((40, 200, 3), 200, np.uint8)
+    texts["t"] = ("ぼやけた", 0.3)
+    for i in range(6, 12):
+        r.step(i * 0.25)
+    assert len(got) == 1 and len(reads) == 2      # 讀了，但信心太低不送
+    r.set_rect((10, 10, 200, 40))
+    frames["img"] = np.full((40, 200, 3), 90, np.uint8)
+    texts["t"] = ("駅前に新しいカフェができた", 0.9)
+    for i in range(12, 18):
+        r.step(i * 0.25)
+    assert got[-1] == ("駅前に新しいカフェができた", "new")
+
+
+def test_flags_record_and_clip(tmp_path):
+    """「這句怪怪的」：同一句只記一次；舊錄音刪掉前把標記段落（前後 15 秒）剪下來，數量有上限。"""
+    import json
+
+    from live_translator.events import SubtitleEvent as E
+    from live_translator.flags import add_flag, flags_path, list_flags, load_flags, save_flagged_clips
+
+    pcm = tmp_path / "live-20261201-100000.pcm"
+    pcm.write_bytes(bytes(32000 * 60))   # 60 秒
+    fp = flags_path(pcm)
+    assert fp.name == "live-20261201-100000.flags.jsonl"
+    add_flag(fp, E(7, "translated", "足のフット", "腳在沸騰", 30.0, 32.0, "ja"), "歌枠")
+    add_flag(fp, E(7, "translated", "足のフット", "腳在沸騰", 30.0, 32.0, "ja"), "歌枠")
+    add_flag(fp, E(9, "translated", "ワンマンね", "只有一個場啊", 50.0, 51.0, "ja"))
+    assert [f["id"] for f in load_flags(fp)] == [7, 9]
+    saved = save_flagged_clips(pcm, tmp_path / "flagged", keep=200)
+    assert len(saved) == 2
+    assert saved[0].stat().st_size == 32000 * 32   # 15 秒前～32＋15 秒
+    meta = json.loads(saved[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["clip_start"] == 15.0 and meta["recording"] == pcm.name and meta["title"] == "歌枠"
+    assert saved[1].stat().st_size == 32000 * (60 - 35)   # 超過錄音結尾就切到結尾
+    # 錄音刪掉後，list_flags 改指向剪下來的段落
+    pcm.unlink()
+    got = {f["id"]: f for f in list_flags(tmp_path)}
+    assert got[7]["audio"].endswith("live-20261201-100000-00030.pcm") and got[7]["clip_start"] == 15.0
+    # 上限：只留最新 1 段，對應的 .json 也一起刪
+    pcm.write_bytes(bytes(32000 * 60))
+    save_flagged_clips(pcm, tmp_path / "flagged", keep=1)
+    assert len(list((tmp_path / "flagged").glob("*.pcm"))) == 1
+    assert len(list((tmp_path / "flagged").glob("*.json"))) == 1
+
+
+def test_overlay_flag_sentence():
+    """右鍵字幕「這句怪怪的」：只能標畫面上已翻好的句子，同一句不重複標；往回捲時標捲到的句子。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.config import load_config
+    from live_translator.events import SubtitleEvent as E
+    from live_translator.overlay.window import OverlayWindow
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    w = OverlayWindow(load_config().overlay)
+    got = []
+    w.on_flag = lambda ev: got.append(ev.id) or True
+    for i in range(1, 6):
+        w._on_event(E(i, "translated", f"文{i}", f"譯{i}", i, i + 1))
+    w._on_event(E(6, "final", "文6", "", 6, 7))
+    assert [e.id for e in w.flag_candidates()] == [4, 5]
+    w._flag_latest()
+    w._flag_latest()
+    assert got == [5]
+    w.scroll = 2
+    assert [e.id for e in w.flag_candidates()] == [3, 4]
+    w._flag_by_id(3)
+    assert got == [5, 3]
+    w.on_flag = lambda ev: False   # 沒存字幕紀錄
+    assert w.flag(w.history[1]) is False and 1 not in w.flagged
+
+
+def test_streaming_revise_after():
+    """延遲修正（asr.revise_after_s）：定稿照常先出；這句後面再聽 1 秒後，用含前後聲音的重聽結果換掉原文。
+    重聽只取這句時間內的字；結果一樣就不送。"""
+    import queue
+    import time
+
+    import numpy as np
+
+    from live_translator.asr.streamer import StreamingRecognizer
+
+    spans = []
+
+    class FakeEngine:
+        current_lang = "ja"
+
+        def detect(self, audio):
+            return "ja"
+
+        def transcribe(self, audio, final, prompt=None, lang=None):
+            return "足の沸騰。"
+
+        def transcribe_span(self, audio, span, prompt=None, lang=None):
+            spans.append((audio.size / 16000, span, prompt))
+            return "足のフット。" if len(spans) == 1 else "足の沸騰。"
+
+    class FakeVad:
+        threshold = 0.5
+
+        def feed(self, chunk):
+            return 1.0 if float(np.sqrt(np.mean(chunk ** 2))) > 0.05 else 0.0
+
+        def reset(self):
+            pass
+
+    q: "queue.Queue[np.ndarray]" = queue.Queue()
+    events = []
+    r = StreamingRecognizer({"revise_after_s": 1.0, "revise_before_s": 0.5}, q, events.append, FakeEngine())
+    r.vad = FakeVad()
+    sr = 16000
+    loud = (np.random.default_rng(1).normal(0, 0.3, sr // 10)).astype(np.float32)
+    quiet = np.zeros(sr // 10, np.float32)
+    for block in [quiet] * 10 + [loud] * 15 + [quiet] * 20 + [loud] * 15 + [quiet] * 25:
+        q.put(block)
+    r.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and len(spans) < 2:
+        time.sleep(0.05)
+    r.stop()
+    states = [(e.state, e.id, e.source) for e in events if e.state in ("final", "revise")]
+    f1, f2 = [s for s in states if s[0] == "final"]
+    assert ("revise", f1[1], "足のフット。") in states
+    assert not any(s[0] == "revise" and s[1] == f2[1] for s in states)   # 結果一樣就不送
+    assert states.index(f1) < states.index(("revise", f1[1], "足のフット。"))
+    dur, (a, b), _ = spans[0]
+    # 聽的範圍：這句前 0.5 秒～後 1 秒；span 是這句在那段聲音裡的位置
+    assert abs(a - 0.5) < 0.15 and abs(dur - (b + 1.0)) < 0.15
+    assert r.revised_count == 1 and r.revise_checks == 2
+
+
+def test_merge_revision_keeps_edges():
+    """延遲修正：開頭、結尾照原本的（重聽常在邊界少字或多抓到前後句的字），只換中間；差太多就不換。"""
+    from live_translator.asr.streamer import merge_revision as m
+
+    assert m("というわけで、こちら。", "けで、こちら") == "というわけで、こちら。"
+    assert m("ぜひ、買ってください。", "ってください。") == "ぜひ、買ってください。"
+    assert m("で、えっと、日本力の皆さんは、", "えっと、日本人の皆さんは、") == "で、えっと、日本力の皆さんは、".replace("日本力", "日本人")
+    assert m("たくさんあったんですけど、", "たくさんあったんですけど、台") == "たくさんあったんですけど、"
+    assert m("アマゾン等で買えますので、", "アマゾン等でね、買えますので、") == "アマゾン等でね、買えますので、"
+    assert m("えー、また。", "えっと、一") == "えー、また。"   # 對錯位置

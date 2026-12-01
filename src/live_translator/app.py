@@ -26,25 +26,54 @@ class _LoadingEngine:
         pass
 
 
-def open_recording(keep: int, same_name_as=None):
+def open_recording(keep: int, same_name_as=None, keep_flagged: int = 200):
     """把這次聽到的聲音存成 logs/live-時間.pcm（16kHz 單聲道 16 位元），只留最近 keep 個。
-    檔名和字幕紀錄 .srt 相同，字幕時間就是音檔裡的秒數，方便回放比對聽錯的地方。"""
+    檔名和字幕紀錄 .srt 相同，字幕時間就是音檔裡的秒數，方便回放比對聽錯的地方。
+    舊錄音刪掉前，使用者標記「這句怪怪的」的段落先剪到 logs/flagged/（最多 keep_flagged 段）。"""
     from datetime import datetime
 
     from .config import ROOT
+    from .flags import save_flagged_clips
 
     d = ROOT / "logs"
     d.mkdir(exist_ok=True)
     old = sorted(d.glob("live-*.pcm"))
     for p in old[: max(0, len(old) - keep + 1)]:
         try:
-            p.unlink()
-        except OSError:
-            pass
+            save_flagged_clips(p, d / "flagged", keep_flagged)
+        except (OSError, ValueError, KeyError) as e:
+            print(f"[log] 剪下標記段落失敗：{e}")
+        for f in (p, p.with_suffix(".meta.json")):
+            try:
+                f.unlink()
+            except OSError:
+                pass
     path = (same_name_as.with_suffix(".pcm") if same_name_as
             else d / f"live-{datetime.now():%Y%m%d-%H%M%S}.pcm")
     print(f"[log] 錄音：{path}")
     return open(path, "ab", buffering=0)
+
+
+def append_meta(recorder, title: str) -> None:
+    """把聽譯的分頁標題寫進錄音旁的 live-*.meta.json（只存本機），夜間分析用來分辨是哪位主播。
+    t 是開始聽譯時錄音的秒數，和 .srt 的時間軸一致。"""
+    import json
+    from datetime import datetime
+    from pathlib import Path
+
+    if recorder is None or not title:
+        return
+    try:
+        path = Path(recorder.name).with_suffix(".meta.json")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = []
+        data.append({"t": round(recorder.tell() / 32000, 1),
+                     "time": datetime.now().isoformat(timespec="seconds"), "title": title})
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def run_live(config_path: str | None = None, file: str | None = None, no_overlay: bool = False,
@@ -55,12 +84,20 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     if load_state().get("asr_engine"):
         cfg["asr"]["engine"] = load_state()["asr_engine"]
     no_overlay = no_overlay or not cfg.overlay.get("enabled", True)
-    glossary = load_glossary(cfg.translate.get("glossary"))
-    corrections = load_corrections(cfg.translate.get("glossary"))
+    glossary = load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
+    corrections = load_corrections(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
     bus = EventBus()
 
+    # 會一直變大的檔案（字幕紀錄、影片字幕快取、Ollama 紀錄檔）超過上限就清，見 housekeeping.py
+    from .housekeeping import startup_cleanup
+
+    try:
+        startup_cleanup(cfg)
+    except Exception as e:  # noqa: BLE001  清理失敗不影響啟動
+        print(f"[清理] 失敗：{e!r}")
+
     # ---- 翻譯 ----
-    from .translate import build_translator
+    from .translate import build_partial_translator, build_translator
     from .translate.worker import TranslationWorker
 
     translator = build_translator(cfg.translate, glossary)
@@ -68,7 +105,10 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     short = lambda m: m.split("/")[-1].split(":")[0] if "/" in m else m  # noqa: E731
     model_label = " / ".join([f"{k}:{short(v)}" for k, v in models.items()] + [f"其他:{short(cfg.translate['model'])}"])         if models else cfg.translate["model"]
     worker = TranslationWorker(translator, bus.publish, int(cfg.translate.get("context_sentences", 4)),
-                               memory_size=int(cfg.translate.get("memory_size", 0)))
+                               memory_size=int(cfg.translate.get("memory_size", 0)),
+                               partial_translate_s=float(cfg.translate.get("partial_translate_s", 0) or 0),
+                               partial_min_chars=int(cfg.translate.get("partial_min_chars", 8)),
+                               partial_translator=build_partial_translator(cfg.translate, glossary))
 
     # 記下用到的 Ollama 模型：OrangeLiveTranslate.exe 強制結束程式後，靠這份清單把模型移出顯示記憶體
     import json
@@ -79,13 +119,16 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     models_file.parent.mkdir(exist_ok=True)
     models_file.write_text(json.dumps({
         "base_url": cfg.translate.get("base_url") or "http://127.0.0.1:11434",
-        "models": translator.all_models() if (cfg.translate.get("provider") or "ollama") == "ollama" else [],
+        "models": (translator.all_models() + ([worker.partial_translator.model] if worker.partial_translator else []))
+        if (cfg.translate.get("provider") or "ollama") == "ollama" else [],
     }), encoding="utf-8")
 
     def deliver(ev: SubtitleEvent) -> None:
         bus.publish(ev)
         if ev.state == "final":
             worker.submit(ev)
+        elif ev.state == "partial":
+            worker.submit_partial(ev)   # 長句先翻暫定譯文（translate.partial_translate_s）
         elif ev.state == "retract":
             worker.retract(ev)
 
@@ -98,6 +141,9 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     replay = None  # 依影片時間快取字幕（只有分頁聽譯才有影片時間，下面建立聲音來源後才決定）
 
     def route(ev: SubtitleEvent) -> None:
+        if ev.state == "revise":
+            # 延遲修正（asr.revise_after_s）只給量測工具用，沒有接到字幕、翻譯、紀錄（E113 未採用）
+            return
         if replay is not None and ev.state in ("partial", "final") and not replay.allow(ev):
             # 這段影片已經翻過（往回拉時間軸重看）：不重翻，改由快取字幕顯示
             if ev.state == "final":
@@ -161,15 +207,31 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         return {"live": state["live"], "asr_model": cfg.asr["model"] if eng == "whisper" else ENGINES.get(eng, eng),
                 "translate_model": model_label, "source": source_kind,
                 "capturing": state["capturing"], "tab_title": state["tab_title"],
-                "language": state["language"]}
+                "language": state["language"],
+                "overlay": getattr(overlay_holder.get("win"), "visibility", None)}
 
     def on_capture(on: bool, title: str) -> None:
         state["capturing"], state["tab_title"] = on, (title if on else "")
         print(f"[audio] {'開始聽譯分頁：' + title if on else '停止聽譯分頁'}")
+        translator.set_topic(title if on else "")  # 直播標題當翻譯背景（translate.title_context，B2）
+        r = recognizer_holder.get("r")
+        if title_hw.get("obj") is not None and r is not None:
+            title_hw["obj"].apply(r.engine, title if on else "")  # E105：換標題就換成員名字提示詞
+        if on:
+            append_meta(getattr(recognizer_holder.get("r"), "recorder", None), title)
         if state["live"]:
             notify_holder["fn"]("" if on else "等待在 Chrome 擴充功能按「聽譯這個分頁」")
+        win = overlay_holder.get("win")
+        if win is not None and state["live"]:
+            win.set_listening(on or screen_state["reader"] is not None)   # 「只在聽譯時顯示」：沒在聽譯就收起字幕視窗
+
+    def on_outdated(version: str) -> None:
+        print(f"[ext] 擴充功能是舊版（{version or '未回報版本'}），影片上會多一份字幕")
+        notify_holder["fn"]("Chrome 擴充功能是舊版：到 chrome://extensions 按 Orange Live Translate 的「重新載入」")
 
     overlay_holder: dict = {}
+
+    title_hw: dict = {}
 
     def make_engine(kind: str):
         from .asr.streamer import build_engine
@@ -177,7 +239,13 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         engine = build_engine({**cfg.asr, "engine": kind})
         engine.set_language(state["language"])
         # 詞彙表裡的日文詞也當作辨識提示，人名、專有名詞比較不會聽錯
-        engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary))
+        engine.add_hotwords("ja", glossary_hotwords(cfg.asr, glossary, cfg.translate.get("auto_glossary")))
+        # 分頁標題提到的成員名字也當辨識提示（asr.title_hotwords，E105）；每個引擎各自記錄加了哪些詞
+        if cfg.asr.get("title_hotwords", False):
+            from .asr.title_names import TitleHotwords, load_members
+
+            title_hw["obj"] = TitleHotwords(load_members(cfg.translate.get("auto_glossary")))
+            title_hw["obj"].apply(engine, state["tab_title"])
         return engine
 
     engine_lock = threading.Lock()
@@ -237,7 +305,9 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                   audio_sink=tab_source.push_pcm16 if tab_source else None,
                   on_capture=on_capture if tab_source else None, on_language=on_language,
                   on_shutdown=lambda: request_shutdown(), on_engine=lambda k: on_engine(k),
-                  on_media_time=on_media_time if replay is not None else None)
+                  on_media_time=on_media_time if replay is not None else None,
+                  on_outdated=on_outdated,
+                  on_overlay=lambda m: (overlay_holder["win"].set_visibility(m) if overlay_holder.get("win") else None))
     ws.start()
     bus.subscribe(ws.publish)
 
@@ -264,9 +334,106 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             stop_event.set()
 
     def set_paused(on: bool) -> None:
+        screen_state["paused"] = on
+        reader = screen_state["reader"]
+        if reader is not None:
+            (reader.paused.set if on else reader.paused.clear)()
         r = recognizer_holder.get("r")
-        if r:
-            (r.paused.set if on else r.paused.clear)()
+        if r:   # 畫面翻譯時聲音辨識一直暫停
+            (r.paused.set if (on or reader is not None) else r.paused.clear)()
+
+    # ---- 畫面翻譯（讀遊戲對話框上的日文，不用聽聲音）----
+    screen_cfg = cfg.get("screen") or {}
+    screen_state: dict = {"reader": None, "last": None, "next_id": 0, "t0": time.monotonic(),
+                          "asr_unloaded": False, "paused": False}
+
+    def screen_time() -> float:
+        r = recognizer_holder.get("r")
+        return r.stream_time if r else time.monotonic() - screen_state["t0"]
+
+    def screen_id() -> int:
+        """和聲音辨識的句子同一套順序（畫面翻譯時聲音辨識已暫停，不會同時取號）。"""
+        r = recognizer_holder.get("r")
+        if r is not None:
+            eid = r.alloc_id()
+        else:
+            screen_state["next_id"] += 1
+            eid = screen_state["next_id"]
+        return eid * 100 if segmenter.enabled else eid
+
+    def on_screen_text(text: str, kind: str) -> None:
+        prev = screen_state["last"]
+        if kind == "extend" and prev is not None:
+            # 字還沒打完就先讀到半句：收回半句，改翻完整的這一句
+            deliver(SubtitleEvent(prev.id, "retract", prev.source, "", prev.start, prev.end, "ja"))
+        t = screen_time()
+        ev = SubtitleEvent(screen_id(), "final", text, "", t, t + 0.5, "ja")
+        screen_state["last"] = ev
+        print(f"[screen] {text}")
+        deliver(ev)
+
+    def unload_asr() -> None:
+        """畫面翻譯不需要語音辨識：釋放模型，省約 2.9GB 顯示記憶體（screen.unload_asr）。"""
+        with engine_lock:
+            r = recognizer_holder.get("r")
+            if r is None or isinstance(r.engine, _LoadingEngine):
+                return
+            old = r.engine
+            r.engine = _LoadingEngine(state["language"])
+            if hasattr(old, "close"):
+                old.close()
+            screen_state["asr_unloaded"] = True
+            print("[screen] 已釋放語音辨識模型")
+
+    def on_screen(rect) -> None:
+        """字幕視窗的系統匣呼叫：rect＝要讀的區域（實體像素）；None＝停止畫面翻譯。"""
+        from .user_state import save_state
+
+        reader = screen_state["reader"]
+        win = overlay_holder.get("win")
+        if rect is None:
+            if reader is None:
+                return
+            screen_state["reader"] = None
+            screen_state["last"] = None
+            threading.Thread(target=reader.stop, daemon=True).start()
+            save_state(screen_mode=False)
+            set_paused(screen_state["paused"])
+            if screen_state["asr_unloaded"] and recognizer_holder.get("r") is not None:
+                screen_state["asr_unloaded"] = False
+                on_engine(cfg.asr.get("engine", "whisper"))   # 重新載入語音辨識
+            if win is not None and state["live"]:
+                win.set_listening(bool(state["capturing"]) or not tab_source)
+            print("[screen] 停止畫面翻譯")
+            return
+        rect = tuple(int(x) for x in rect)
+        if reader is not None:
+            reader.set_rect(rect)
+            screen_state["last"] = None
+            return
+        from .screen.reader import ScreenReader, window_title_at
+
+        def status(s: str) -> None:
+            (win.set_status if win is not None else notify_holder["fn"])(s)
+            if s.startswith("畫面翻譯無法啟動"):
+                on_screen(None)
+                if win is not None:
+                    win.set_screen_active(False)
+
+        reader = ScreenReader(rect, on_screen_text, screen_cfg, on_status=status)
+        screen_state["reader"] = reader
+        if screen_state["paused"]:
+            reader.paused.set()
+        set_paused(screen_state["paused"])
+        reader.start()
+        save_state(screen_mode=True)
+        game = window_title_at(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+        print(f"[screen] 開始畫面翻譯：{rect}（{game or '未知視窗'}）")
+        append_meta(getattr(recognizer_holder.get("r"), "recorder", None), f"畫面翻譯：{game}")
+        if screen_cfg.get("unload_asr", True):
+            threading.Thread(target=unload_asr, daemon=True).start()
+        if win is not None:
+            win.set_listening(True)
 
     def boot(notify) -> None:
         """在背景載入模型，避免視窗卡住。"""
@@ -276,11 +443,21 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         try:
             notify("載入翻譯模型…")
             translator.warmup()
-            notify("載入語音辨識模型…（第一次會下載約 1.6GB）")
-            engine = make_engine(cfg.asr.get("engine", "whisper"))
+            if screen_state["reader"] is not None and screen_cfg.get("unload_asr", True):
+                # 上次結束時在畫面翻譯：先不載入語音辨識（停止畫面翻譯時才載入）
+                engine = _LoadingEngine(state["language"])
+                screen_state["asr_unloaded"] = True
+            else:
+                notify("載入語音辨識模型…（第一次會下載約 1.6GB）")
+                engine = make_engine(cfg.asr.get("engine", "whisper"))
             r = StreamingRecognizer(cfg.asr, source.queue, route, engine)
+            if screen_state["reader"] is not None or screen_state["paused"]:
+                r.paused.set()
             if cfg.log.get("save_audio", True) and not file:
-                r.recorder = open_recording(int(cfg.log.get("keep_audio", 3)), srt_holder.get("path"))
+                r.recorder = open_recording(int(cfg.log.get("keep_audio", 3)), srt_holder.get("path"),
+                                            int(cfg.log.get("keep_flagged", 200)))
+                if state["capturing"]:   # 模型還在載入時就按了聽譯
+                    append_meta(r.recorder, state["tab_title"])
             recognizer_holder["r"] = r
             if replay is not None:
                 r.on_tick = replay_tick
@@ -289,10 +466,14 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             source.start()
             state["live"] = True
             ws.broadcast({"type": "status", **status()})
-            if tab_source and not state["capturing"]:
+            screen_on = screen_state["reader"] is not None
+            if tab_source and not state["capturing"] and not screen_on:
                 notify("等待在 Chrome 擴充功能按「聽譯這個分頁」")
-            else:
+            elif not screen_on:
                 notify("")
+            win = overlay_holder.get("win")
+            if win is not None:
+                win.set_listening(bool(state["capturing"]) or not tab_source or screen_on)
             print(f"[app] 模型就緒，聲音來源：{source.device_name}")
         except Exception as e:
             import traceback
@@ -308,6 +489,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             source.stop()
         except Exception:
             pass
+        if screen_state["reader"] is not None:
+            screen_state["reader"].stop()
         r = recognizer_holder.get("r")
         if r:
             r.stop()
@@ -332,11 +515,13 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             r = recognizer_holder.get("r")
             # 延遲 = 現在已播到的時間 − 這句結束的時間（含停頓判定、辨識、翻譯）
             lag = (r.stream_time - ev.end) if r else 0.0
-            if ev.state == "partial":
+            if ev.state == "partial" and ev.target:
+                print(f"\r\033[K[{ev.start:7.1f}s～{ev.end:7.1f}s] 暫：{ev.target}  (+{lag:.1f}s)")
+            elif ev.state == "partial":
                 print(f"\r  … {ev.source[-60:]}", end="", flush=True)
             elif ev.state == "final":
                 tag = {"ja": "日", "en": "英"}.get(ev.lang, ev.lang or "原")
-                print(f"\r\033[K[{ev.start:7.1f}s] {tag}：{ev.source}  (+{lag:.1f}s)")
+                print(f"\r\033[K[{ev.start:7.1f}s～{ev.end:7.1f}s] {tag}：{ev.source}  (+{lag:.1f}s)")
             elif ev.state == "translated":
                 print(f"\r\033[K           中：{ev.target}  (+{lag:.1f}s)")
 
@@ -362,10 +547,53 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
 
     win = OverlayWindow(cfg.overlay, on_pause=set_paused, on_quit=shutdown,
                         on_language=on_language, language=state["language"],
-                        on_engine=on_engine, engine=cfg.asr.get("engine", "whisper"))
+                        on_engine=on_engine, engine=cfg.asr.get("engine", "whisper"),
+                        on_visibility=lambda _m: ws.broadcast({"type": "status", **status()}))
     overlay_holder["win"] = win
     bus.subscribe(win.push)
-    win.show()
+    if win.should_show():   # 「隱藏」模式就不顯示（系統匣照常）
+        win.show()
+    if not file:   # 檢查新版（每天最多一次；update.repo 空白就不查）
+        from .updates import check_in_background
+
+        check_in_background(cfg.get("update") or {}, win.notify_update)
+
+    # 第一次使用的引導（沒看過、也沒有任何直播紀錄才自動出現；系統匣「使用引導…」可以再開）
+    from .config import ROOT as _root
+    from .overlay.onboarding import OnboardingWindow, should_onboard
+    from .user_state import load_state, save_state
+
+    guide: dict = {"win": None}
+
+    def open_onboarding() -> None:
+        if guide["win"] is None:
+            guide["win"] = OnboardingWindow(status, lambda: bool(ws.clients), overlay=win,
+                                            on_done=lambda: save_state(onboarded=True))
+            bus.subscribe(guide["win"].push)
+        guide["win"].show()
+        guide["win"].raise_()
+        guide["win"].activateWindow()
+
+    win.on_onboarding = open_onboarding
+
+    def on_flag(ev: SubtitleEvent) -> bool:
+        """右鍵「這句怪怪的」：記到和字幕紀錄同名的 .flags.jsonl（調校時用錄音重現）。"""
+        path = srt_holder.get("path")
+        if path is None:   # log.save_srt 關掉了：沒有時間軸可以對
+            return False
+        from .flags import add_flag, flags_path
+
+        add_flag(flags_path(path), ev, state["tab_title"])
+        print(f"[flag] 標記：{ev.source} → {ev.target}")
+        return True
+
+    win.on_flag = on_flag
+    if not file and should_onboard(load_state(), _root / "logs"):
+        open_onboarding()
+    # 畫面翻譯：上次結束時開著，這次就接著讀同一塊區域（boot 看到就不載入語音辨識）
+    win.on_screen = on_screen
+    if not file and load_state().get("screen_mode") and win.screen_region():
+        win._set_screen(True)
     threading.Thread(target=boot, args=(win.set_status,), daemon=True).start()
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     # 讓 Ctrl+C 在 Qt 事件迴圈中也能生效

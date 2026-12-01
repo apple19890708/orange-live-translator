@@ -37,6 +37,11 @@ class RoutingTranslator(Translator):
         self.by_lang = by_lang
         self.default = default
 
+    def set_topic(self, title: str) -> None:
+        super().set_topic(title)
+        for t in [self.default, *self.by_lang.values()]:
+            t.set_topic(title)
+
     def pick(self, lang: str, text: str = "") -> Translator:
         if text and has_english(text):
             return self.default

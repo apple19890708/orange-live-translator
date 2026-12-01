@@ -1,4 +1,5 @@
 .venv/
+.venv-train/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -24,3 +25,16 @@ tuning/benchmark/**/*.json
 tuning/benchmark/**/*.txt
 tuning/benchmark/mae/ja_refs.py
 tuning/reports/
+
+# 夜間任務的開關檔
+tuning/nightly/LOCK
+tuning/nightly/PAUSE
+tuning/benchmark/ocr/*.pcm
+tuning/benchmark/**/*.pcm
+tuning/train_data/
+models/
+
+# YouTube 字幕檔（別人影片的字幕，同上，只留在本機）
+tuning/benchmark/**/*.json3
+# 夜間任務的還原快照（只在本機用來退回；資料夾上限見 RUNBOOK）
+tuning/nightly/patches/*.patch

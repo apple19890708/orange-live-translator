@@ -9,19 +9,21 @@ audio:
 
 asr:
   model: large-v3              # large-v3（較準，預設）或 large-v3-turbo（快約 3 倍，但日文較常聽錯）
+  # engine: whisper            # 辨識模型：whisper（預設）、anime（anime-whisper）、reazon（ReazonSpeech）、cohere（Cohere Transcribe，測試中：需要 CUDA 版 PyTorch、不支援提示詞與詞彙表提示）
   device: cuda
   compute_type: int8_float16   # 顯示記憶體不足可改 int8
   language: auto               # auto（自動判斷）、ja（只聽日文）、en（只聽英文）
   languages: [ja, en]          # auto 時只在這些語言中判斷
   vad_threshold: 0.5           # 0～1，越高越不容易把背景音當人聲
-  vad_mode: window             # window＝每次重算最近 1 秒（原本）；stateful＝連續偵測，保留前後狀態（激動喊叫較不會漏，I16）
-  vad_end_threshold: null      # stateful 專用：「還在說話」的門檻（null = 同 vad_threshold）。這個模型在句間停頓時機率仍偏高，門檻要高一點句子才不會拖長
-  vad_keep: max                # stateful 專用：「還在說話」看每 100ms 裡的 max（最高）／mean（平均）／last（最後一個 32ms 視窗）
+  vad_mode: stateful           # stateful＝連續偵測，保留前後狀態（漏聽較少，E67／E70）；window＝每次重算最近 1 秒（舊做法）
+  vad_end_threshold: 0.8       # stateful 專用：「還在說話」的門檻（null = 同 vad_threshold）。這個模型在句間停頓時機率仍偏高，門檻要高一點句子才不會拖長
+  vad_keep: last               # stateful 專用：「還在說話」看每 100ms 裡的 max（最高）／mean（平均）／last（最後一個 32ms 視窗）
   min_silence_ms: 600          # 停頓多久算一句結束
   incomplete_hold_ms: 1000     # 句子像沒講完（〜て、〜けど、and…）時多等多久，0 = 關閉
   soft_max_s: 6                # 一句超過幾秒後，短暫換氣就切句（降低長句延遲）
   soft_pause_ms: 250           # 上面說的「短暫換氣」長度
   prompt_chars: 60             # 給 Whisper 的前文字數（實測 60 最好）
+  title_hotwords: true         # 分頁標題提到 hololive 成員時，把她的日文名字加進辨識提示詞（成員表在自動詞彙表 members 段落，E105；11-30 使用者決定預設打開）
   prompt_seed: えっと、それはそうなんだけど、でも難しいよね。じゃあ、次いきます！   # 有標點的範例句，讓辨識結果帶「、。！？」
   resegment: false             # 依「。！？」重新斷句。實測會讓譯文缺上下文（翻譯 chrF 25.8→27.0 關掉較好，E38），預設關閉
   resegment_split: true        # resegment 開啟時：一段多句是否拆開
@@ -35,7 +37,7 @@ asr:
     en: []
   partial_interval_s: 0.8      # 說話中多久更新一次暫定字幕
   min_speech_ms: 300           # 太短的聲音忽略
-  loud_rms: 0                  # 大聲說話時不算停頓（激動喊叫時 VAD 常判斷錯，I16）：音量門檻，例 0.05；0 = 關閉（實測對照組變好、調校組的歌曲段變差，未採用，E63）
+  loud_rms: 0.05               # 大聲說話時不算停頓（激動喊叫時 VAD 常判斷錯，I16）：音量門檻；0 = 關閉。連續偵測下漏聽＋聽錯 對照組 8.6%→7.2%（E72，11-26 使用者決定採用）
   loud_min_prob: 0.05          # 配合 loud_rms：VAD 機率至少要這麼多（純音樂通常接近 0）
   retry_sparse: false          # 定稿太稀疏（前文提示讓 Whisper 跳過句子開頭，I16）就不給前文重聽
   sparse_min_s: 5.0            # retry_sparse：句子至少幾秒才檢查
@@ -46,15 +48,22 @@ translate:
   model: hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0   # 預設模型（英文、日英夾雜、models 沒列到的語言）；翻譯專用 1.8B，顯示記憶體 2.1GB（qwen3:8b 要 5.2GB），英文 chrF 36.7 vs 36.5（E66）
   models:                      # 依原文語言指定模型；名稱含 sakura 會自動套用 Sakura 專用提示詞
     ja: hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS   # 日翻中專用，口語和語氣比 qwen3:8b 好
+    # 選項：高精度版 sakura-galtransl-7b-v3.7:q6（6.2GB，多吃約 1.8GB 顯示記憶體），chrF 各組 +0.2～0.5（E107）
   base_url: http://127.0.0.1:11434
   api_key_env: ""              # provider=openai 時，從這個環境變數讀金鑰
   temperature: 0.2
   raw_prompt: auto             # Hy-MT2 專用：auto = 1.8B 自動改用 raw 模式（Ollama 對它自動產生的對話範本是壞的，E66）
   context_sentences: 4         # 翻譯時附帶前幾句（6、8 句實測 chrF 反而較低，E65）
+  partial_translate_s: 2       # 暫定譯文：一句講超過幾秒還沒講完，就先翻已聽到的部分（灰色），定稿後整句重翻蓋掉；0 = 關閉
+                               # 開口到第一個中文 90% 8.1→4.4 秒（3 秒，E75）→3.5 秒（2 秒，E81），定稿延遲不變
+  partial_min_chars: 8          # 暫定譯文：比上次翻的多出幾個字才再翻一次
+  partial_model: ""             # 暫定譯文另用的模型（例：hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0，較快）；空白＝和定稿同一個（E109 量測中）
+  title_context: true          # 把聽譯分頁的標題（直播標題）當翻譯背景給 Sakura（只放前文區，不給辨識）；chrF 對照組 39.05→39.8、中文 OCR 組 29.0→29.7、調校組持平（E95）
   memory_size: 0               # 翻譯記憶：同一句原文沿用第一次的譯文（例 3000）；實測翻譯 chrF 26.7→26.3，預設關閉（E43）
   target: zh-TW
   opencc: s2twp                # 簡轉繁＋台灣用語；空白則不轉
   glossary: glossary.yaml
+  auto_glossary: data/auto_glossary.yaml   # 自動詞彙表（夜間任務量測過才加入）；和 glossary 合併，同一個詞以 glossary 為準；不想用就設成 false
 
 replay:                        # 依影片時間快取字幕（Chrome 分頁聽譯 YouTube 時）
   enabled: true                # 往回拉時間軸重看已翻過的段落：直接顯示當時的字幕，不重新辨識、翻譯（譯文一致）
@@ -68,6 +77,8 @@ refine:                        # 直播後精聽（run.bat refine 錄音.pcm）
   initial_prompt: ""           # 不要給範例句：同樣會引發幻聽（實測 CER 52%）
   vad_min_silence_ms: 500
   word_timestamps: false       # 字級時間會讓辨識變差（實測 4.5%→5.0%），預設關閉
+  retry_stuck: true            # 沿用前文偶爾會卡住（每 30 秒只輸出「んんん」、或同一句一直重複，整段漏掉）：
+  stuck_gap: 20                #   有內容的句子之間空了 stuck_gap 秒以上，就把那段改成不沿用前文重聽，字明顯變多才替換（E71）
 
 server:
   host: 127.0.0.1
@@ -81,8 +92,30 @@ overlay:
   width: 1100
   lines: 2                     # 同時顯示幾句
   opacity: 0.75                # 背景不透明度
+  idle_hide_sec: 8             # 聽譯中沒人說話幾秒後先藏起字幕視窗，有新字幕再出現（只在 visibility: auto 時）；0＝不藏。系統匣「字幕視窗」可切換
+  hover_opacity: 0.25          # 滑鼠停在字幕上時變淡到多少（看得到下面的影片）；用滾輪、拖曳時恢復；1＝不變淡
+  hide_from_capture: false     # 錄影、截圖、直播擷取畫面時不拍到字幕視窗（Windows 10 2004 以上）；系統匣「字幕視窗」可切換
+  visibility: auto             # 字幕視窗什麼時候顯示：auto＝只在聽譯時（只看影片字幕翻譯時不擋畫面）、always＝一直、hidden＝隱藏；系統匣或擴充功能選單也能切換（會記住）
+
+screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊戲字幕）」）：讀遊戲對話框上的日文，不用聽聲音
+  interval: 0.25               # 每幾秒截一次框選的區域
+  settle: 0.35                 # 畫面停住多久才讀字（遊戲的字一個字一個字打出來，還在變就等）
+  max_wait: 1.5                # 背景一直在動（動畫）停不下來時，最多等幾秒就讀一次
+  typing_wait: 6.0             # 只有一小塊在變（字還在打）時最多等幾秒；太短長句會先翻半句再換成整句
+  min_conf: 0.6                # 讀字信心低於這個就不翻（多半是讀到圖案）
+  split_ratio: 4.0             # 一行字太長時，切成「寬度不超過高度幾倍」的幾段再讀（太長會被擠壞讀錯）
+  unload_asr: true             # 畫面翻譯時釋放語音辨識模型，省約 2.9GB 顯示記憶體（停止時重新載入，約 10 秒）
+  # 需要的套件：pip install -e .[screen]；第一次使用會從 Hugging Face 下載讀字模型 kha-white/manga-ocr-base（約 450MB）
+
+update:
+  check: true                  # 開啟時檢查有沒有新版（每天最多一次，只查 GitHub Releases、不送任何使用者資料；有新版只在系統匣通知，不會自動下載）
+  repo: ""                     # 發佈新版的 GitHub 專案（帳號/專案名稱）；空白＝不檢查
 
 log:
   save_srt: true               # 即時字幕存成 logs/*.srt
   save_audio: true             # 同時把聽到的聲音存成 logs/*.pcm（約 115MB／小時），聽錯時可回放比對
   keep_audio: 3                # 只保留最近幾場的錄音
+  keep_srt: 100                # 字幕紀錄（logs/*.srt）只保留最近幾場；0＝不清
+  keep_flagged: 200            # 右鍵「這句怪怪的」標記過的段落：舊錄音刪掉前先剪到 logs/flagged/（每段約 1MB），最多留幾段
+  subs_cache_mb: 200           # 影片字幕翻譯快取（cache/subs）上限，超過就刪最舊的；0＝不清
+  trim_ollama_log_mb: 500      # Ollama 自己的紀錄檔（%LOCALAPPDATA%\Ollama\server.log）每翻一句寫好幾行、不會自動清，啟動時超過這個大小（MB）就清空；0＝不清

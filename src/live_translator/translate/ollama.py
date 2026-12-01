@@ -1,6 +1,9 @@
 """本機 Ollama 翻譯。"""
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import httpx
 
 from .base import Translator
@@ -44,11 +47,57 @@ class OllamaTranslator(Translator):
         }
         if self._supports_think:
             body["think"] = False    # Qwen3 等推理模型：關掉思考，降低延遲
-        r = self.client.post(f"{self.base_url}/api/chat", json=body)
-        if r.status_code == 400 and "think" in r.text:
+        r = self.post(f"{self.base_url}/api/chat", body)
+        if getattr(r, "status_code", 200) == 400 and "think" in r.text:
             # 不支援 think 參數的模型（例如 Sakura）
             self._supports_think = False
             body.pop("think", None)
-            r = self.client.post(f"{self.base_url}/api/chat", json=body)
-        r.raise_for_status()
+            r = self.post(f"{self.base_url}/api/chat", body)
         return r.json()["message"]["content"]
+
+    def post(self, url: str, body: dict) -> httpx.Response:
+        """送出請求。模型一直重複同一個字時，Ollama 會中止並回 500「token repeat limit reached」
+        （11-26 查到：影片字幕翻到一半停住、即時字幕偶爾沒譯文都是這個）。
+        這時提高重複懲罰、換一個隨機種子重試一次；其他錯誤照原樣丟出（含 Ollama 回的錯誤內容）。"""
+        r = self.client.post(url, json=body)
+        code = getattr(r, "status_code", 200)   # 測試用的假回應可能沒有狀態碼
+        if code == 500 and "repeat limit" in r.text:
+            opts = dict(body.get("options") or {})
+            opts["repeat_penalty"] = float(opts.get("repeat_penalty", 1.0)) + 0.15
+            opts["seed"] = int(opts.get("seed", 42)) + 1
+            print(f"[translate] 模型重複同一個字被 Ollama 中止，提高重複懲罰重試（{opts['repeat_penalty']:.2f}）")
+            r = self.client.post(url, json={**body, "options": opts})
+            code = r.status_code
+        if code >= 400 and not (code == 400 and "think" in r.text):
+            raise httpx.HTTPStatusError(f"Ollama {r.status_code}：{r.text[:300]}", request=r.request, response=r)
+        return r
+
+
+def ollama_log_files() -> list[Path]:
+    """Ollama 自己的工作紀錄（Windows 在 %LOCALAPPDATA%/Ollama/server*.log）。"""
+    base = Path(os.environ.get("LOCALAPPDATA", "")) / "Ollama" if os.name == "nt" else Path.home() / ".ollama" / "logs"
+    return sorted(base.glob("server*.log")) if base.is_dir() else []
+
+
+def trim_ollama_log(limit_mb: float) -> int:
+    """Ollama 的紀錄每個翻譯請求都寫好幾行、只在 Ollama 重開時換新檔，幾天就長到好幾 GB（11-26 發現 3.6GB）。
+    超過 limit_mb 就清空：正在寫的 server.log 清成 0（Ollama 開著也可以，之後接著從頭寫），
+    舊的 server-1.log 等直接刪。回傳清掉的位元組數。limit_mb <= 0 就不做。"""
+    if limit_mb <= 0:
+        return 0
+    freed = 0
+    for f in ollama_log_files():
+        try:
+            size = f.stat().st_size
+            if size < limit_mb * 1024 * 1024:
+                continue
+            if f.name == "server.log":
+                with open(f, "r+b") as fh:
+                    fh.truncate(0)
+            else:
+                f.unlink()
+            freed += size
+        except OSError as e:
+            print(f"[ollama] 清不掉紀錄 {f.name}：{e}")
+    return freed
+

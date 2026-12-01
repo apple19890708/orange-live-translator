@@ -1,20 +1,25 @@
-// YouTube 頁面：顯示翻譯字幕。
-// 有日文字幕的影片 → 本機服務抓字幕整份翻譯，依播放時間顯示（路線 A）
-// 直播或沒有字幕 → 顯示本機即時聽譯的結果（路線 B）
+// YouTube 頁面：
+// - 有日文字幕的影片 → 本機服務抓字幕整份翻譯，依播放時間疊在影片上（路線 A）
+// - 即時聽譯（路線 B）的字幕只顯示在桌面浮動視窗；聽譯進行中，影片上不顯示任何字幕，避免畫面出現兩個字幕框
+// - 聽譯這個分頁時，回報影片播放時間（往回拉時間軸時顯示當時翻好的字幕）
+// - 影片上顯示狀態提示（11-26 使用者：要更直覺）：沒有字幕、直播中、開始聽譯時告訴使用者現在是哪個模式、下一步按什麼
 (() => {
   const S = {
     enabled: true,
-    mode: "auto",        // auto / subs / live
     showSource: true,
     fontSize: 26,
     connected: false,
     videoId: null,
     cues: [],
+    cueKeys: new Map(),  // 去重：同一句重送（重新連線、接著翻）時只更新譯文，不重複加
     total: 0,
+    translated: 0,       // 已翻好的句數（伺服器算的）
     subsState: "idle",   // idle / loading / ready / live / none / error
     subsMessage: "",
-    live: new Map(),     // id → 事件
     capturing: false,    // 這個分頁正在被聽譯
+    serverLive: false,   // 浮動視窗正在顯示即時聽譯（有分頁在聽譯，或聽的是系統聲音）
+    hintKey: "",         // 目前的狀態提示（換了才重新計時）
+    hintSince: 0,
   };
   let port = null;
   let box = null;
@@ -45,25 +50,38 @@
         break;
       case "capture":
         S.capturing = msg.on;
-        if (msg.on) { S.live.clear(); reportTime(false, true); }
+        if (msg.on) reportTime(false, true);
         break;
-      case "video_cues":
+      case "status":
+        // 分頁來源只有按了聽譯才有字幕；系統聲音、音檔來源一開就在聽
+        S.serverLive = !!msg.capturing || (!!msg.live && msg.source !== "tab");
+        break;
+      case "video_cues": {
         if (msg.video_id !== S.videoId) return;
-        for (const c of msg.cues) S.cues.push(c);
-        S.cues.sort((a, b) => a.start - b.start);
+        let added = false;
+        for (const c of msg.cues) {
+          const key = c.start + "|" + c.source;
+          const old = S.cueKeys.get(key);
+          if (old) { if (c.target) old.target = c.target; continue; }
+          S.cueKeys.set(key, c);
+          S.cues.push(c);
+          added = true;
+        }
+        if (added) S.cues.sort((a, b) => a.start - b.start);
         S.total = msg.total;
+        S.translated = msg.translated ?? S.cues.filter((c) => c.target).length;
         S.subsState = msg.done ? "ready" : "loading";
+        break;
+      }
+      case "video_cleared":
+        if (msg.video_id !== S.videoId) return;
+        resetSubs();
+        requestVideo(true);
         break;
       case "video_error":
         if (msg.video_id !== S.videoId) return;
         S.subsState = msg.reason === "live" ? "live" : msg.reason === "no_subs" ? "none" : "error";
         S.subsMessage = msg.message || "";
-        break;
-      case "subtitle":
-        if (msg.state === "drop" || msg.state === "retract") { S.live.delete(msg.id); break; }
-        const cur = S.live.get(msg.id);
-        if (!(cur && cur.state === "translated" && msg.state !== "translated")) S.live.set(msg.id, msg);
-        while (S.live.size > 6) S.live.delete(S.live.keys().next().value);
         break;
     }
     render();
@@ -75,7 +93,20 @@
   function mainVideo() {
     return document.querySelector("#movie_player video") || document.querySelector("video");
   }
+  // 影片字幕還在翻時，告訴伺服器播放到哪：跳進度就從新位置開始翻（11-26 使用者要求）
+  let lastPos = 0;
+  function reportSubsPos(seek = false) {
+    if (S.capturing || !S.connected || !S.videoId || S.subsState !== "loading") return;
+    const v = mainVideo();
+    if (!v) return;
+    const now = Date.now();
+    if (!seek && now - lastPos < 5000) return;
+    lastPos = now;
+    post({ type: "subs_pos", video_id: S.videoId, t: v.currentTime });
+  }
+
   function reportTime(seek = false, force = false) {
+    reportSubsPos(seek);
     if (!S.capturing || !S.connected || !S.videoId) return;
     const v = mainVideo();
     if (!v) return;
@@ -92,7 +123,7 @@
     const v = mainVideo();
     if (!v || v === hooked) return;
     hooked = v;
-    v.addEventListener("seeking", () => { S.live.clear(); reportTime(true); render(); });
+    v.addEventListener("seeking", () => reportTime(true));
     v.addEventListener("seeked", () => reportTime(true));
     for (const ev of ["play", "pause", "ratechange"]) v.addEventListener(ev, () => reportTime(false, true));
   }
@@ -110,17 +141,39 @@
     if (!force && id === S.videoId) return;
     if (id !== S.videoId) {
       S.videoId = id;
-      S.cues = [];
-      S.total = 0;
-      S.live.clear();
-      S.subsState = "idle";
-      S.subsMessage = "";
+      resetSubs();
     }
-    if (!id || S.mode === "live" || !S.connected) return;
+    if (!id || !S.connected) return;
     if (S.subsState === "ready" || S.subsState === "live" || S.subsState === "none") return;
     S.subsState = "loading";
-    post({ type: "load_video", video_id: id });
+    const v = mainVideo();
+    post({ type: "load_video", video_id: id, t: v ? v.currentTime : 0 });
   }
+
+  function resetSubs() {
+    S.cues = [];
+    S.cueKeys = new Map();
+    S.total = 0;
+    S.translated = 0;
+    S.subsState = "idle";
+    S.subsMessage = "";
+  }
+
+  // 擴充功能選單的按鈕：「繼續翻譯影片字幕」「清除這部影片的翻譯」
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (!msg || !S.videoId) { reply({ ok: false, error: "這個分頁不是 YouTube 影片" }); return; }
+    if (!S.connected) { reply({ ok: false, error: "還沒連上本機程式" }); return; }
+    if (msg.type === "subs_retry") {
+      S.subsState = "idle";
+      requestVideo(true);
+      reply({ ok: true });
+    } else if (msg.type === "subs_clear") {
+      post({ type: "clear_video", video_id: S.videoId });
+      resetSubs();
+      S.subsState = "loading";
+      reply({ ok: true });
+    }
+  });
 
   // ---------- 畫面 ----------
   function ensureBox() {
@@ -145,10 +198,10 @@
     return null;
   }
 
-  function useLive() {
-    if (S.capturing || S.mode === "live") return true;
-    if (S.mode === "subs") return false;
-    return S.subsState === "live" || S.subsState === "none" || S.subsState === "error";
+  // 影片上只顯示「翻譯好的影片字幕」：聽譯進行中（字幕在浮動視窗）、直播、沒有字幕時都不顯示
+  function showSubs() {
+    if (S.capturing || S.serverLive) return false;
+    return S.subsState === "ready" || S.subsState === "loading";
   }
 
   function line(src, tgt, cls = "") {
@@ -170,34 +223,52 @@
     return d;
   }
 
+  // 狀態提示：[文字, 顯示幾毫秒]。換了狀態才重新計時，時間到就收起來，不一直擋畫面
+  const CAPTURE_KEY = "Alt+Shift+L";
+  function hintFor() {
+    if (S.capturing || S.serverLive) return ["即時聽譯中：字幕顯示在桌面字幕視窗", 4000];
+    switch (S.subsState) {
+      case "none": return [`這部影片沒有日文字幕 → 按 ${CAPTURE_KEY}（或工具列的 Orange 圖示）開始即時聽譯`, 10000];
+      case "live": return [`直播中，沒有字幕可以先翻 → 按 ${CAPTURE_KEY}（或工具列的 Orange 圖示）開始即時聽譯`, 10000];
+      case "error": return ["影片字幕翻譯中斷（翻好的已保留）→ 按 Orange 圖示 →「繼續翻譯影片字幕」", 15000];
+      case "ready":
+        if (S.total && S.translated < S.total) {
+          return [`影片字幕有 ${S.total - S.translated} 句沒翻成功 → 按 Orange 圖示 →「繼續翻譯影片字幕」補翻`, 8000];
+        }
+        return ["影片字幕已翻好（Alt+T 可以關掉）", 3000];
+    }
+    return null;
+  }
+  function currentHint() {
+    const h = hintFor();
+    const key = h ? S.videoId + "|" + h[0] : "";
+    if (key !== S.hintKey) { S.hintKey = key; S.hintSince = Date.now(); }
+    return h && Date.now() - S.hintSince < h[1] ? h[0] : "";
+  }
+
   let lastKey = "";
   function render() {
     const b = ensureBox();
     if (!b) return;
+    const hint = S.connected && S.videoId ? currentHint() : "";
     // 本機程式沒開時完全不顯示（連線狀態可以在擴充功能的選單裡看到）
-    b.style.display = S.enabled && S.videoId && S.connected ? "" : "none";
-    if (!S.enabled || !S.connected) return;
+    const visible = S.enabled && S.videoId && S.connected && (showSubs() || hint);
+    b.style.display = visible ? "" : "none";
+    if (!visible) return;
     const linesEl = b.querySelector(".lt-lines");
     const statusEl = b.querySelector(".lt-status");
     const rows = [];
     let status = "";
 
-    if (useLive()) {
-      const items = [...S.live.values()].sort((a, b) => a.id - b.id);
-      const finals = items.filter((e) => e.state !== "partial").slice(-2);
-      const partial = items.filter((e) => e.state === "partial").slice(-1);
-      for (const e of finals) rows.push([e.source, e.state === "translated" ? e.target : "…", ""]);
-      for (const e of partial) rows.push([e.source, "", "lt-partial"]);
-      // 只有正在聽譯這個分頁時才提示；沒聽譯就什麼都不顯示，不干擾看影片
-      if (!items.length && S.capturing) status = "聽譯這個分頁中，等待說話…";
-    } else {
-      const v = document.querySelector("video");
+    if (showSubs()) {
+      const v = mainVideo();
       const cue = v ? findCue(v.currentTime) : null;
       if (cue) rows.push([cue.source, cue.target || "…", ""]);
       if (S.subsState === "loading") {
-        status = S.total ? `翻譯字幕中 ${S.cues.length}/${S.total}` : "讀取字幕中…";
+        status = S.total ? `影片字幕翻譯中 ${S.translated}/${S.total}（從目前播放位置開始翻，不用按聽譯）` : "讀取影片字幕中…";
       }
     }
+    if (hint) status = hint;
 
     const key = JSON.stringify([rows, status, S.showSource, S.fontSize]);
     if (key === lastKey) return;
@@ -205,22 +276,20 @@
     linesEl.replaceChildren(...rows.map(([s, t, c]) => line(s, t, c)));
     statusEl.textContent = status;
     statusEl.style.display = status ? "" : "none";
+    statusEl.classList.toggle("lt-hint", !!hint);
   }
 
   // ---------- 設定 ----------
   async function loadSettings() {
-    const st = await chrome.storage.local.get(["enabled", "mode", "showSource", "fontSize"]);
+    const st = await chrome.storage.local.get(["enabled", "showSource", "fontSize"]);
     S.enabled = st.enabled ?? true;
-    S.mode = st.mode ?? "auto";
     S.showSource = st.showSource ?? true;
     S.fontSize = st.fontSize ?? 26;
   }
 
   chrome.storage.onChanged.addListener(async (_changes, area) => {
     if (area !== "local") return;
-    const prevMode = S.mode;
     await loadSettings();
-    if (prevMode !== S.mode) requestVideo(true);
     lastKey = "";
     render();
   });

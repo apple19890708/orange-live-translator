@@ -1,6 +1,6 @@
 [project]
 name = "live-translator"
-version = "0.1.0"
+dynamic = ["version"]   # 版本號只寫在 VERSION 檔（程式、擴充功能、安裝檔共用）
 description = "本機 GPU 即時日翻中字幕（Whisper + 本機 LLM）"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -22,6 +22,8 @@ dependencies = [
 dev = ["pytest"]
 # anime-whisper 辨識模型需要（PyTorch 請用 CUDA 版：pip install torch --index-url https://download.pytorch.org/whl/cu128）
 anime = ["torch", "transformers>=4.45", "accelerate"]
+# 畫面翻譯（讀遊戲對話框的字）：找文字位置用 RapidOCR、讀字用 manga-ocr 模型（處理器版 PyTorch 即可）
+screen = ["torch", "transformers>=4.45", "rapidocr_onnxruntime", "pillow"]
 
 [project.scripts]
 live-translator = "live_translator.__main__:main"
@@ -29,6 +31,9 @@ live-translator = "live_translator.__main__:main"
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

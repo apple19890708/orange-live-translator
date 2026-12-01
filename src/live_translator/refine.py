@@ -41,6 +41,15 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[
     if engine is None:
         engine = WhisperEngine(acfg)
     lang = rcfg.get("language") or (acfg.get("language") if acfg.get("language") not in (None, "auto") else "ja")
+    cond = bool(rcfg.get("condition_on_previous_text", True))
+    lines = _transcribe(audio, engine, rcfg, lang, cond, progress)
+    if cond and rcfg.get("retry_stuck", True):
+        lines = _retry_stuck(audio, engine, rcfg, lang, lines)
+    return lines
+
+
+def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, progress=None,
+                offset: float = 0.0) -> list[Line]:
     # 實測（tuning/experiments.md E50）：整段離線辨識時，提示詞與範例句都會引發幻聽迴圈（CER 51～361%），預設關閉
     hotwords = engine.hotwords.get(lang) if rcfg.get("hotwords", False) else None
     segments, info = engine.model.transcribe(
@@ -48,7 +57,7 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[
         language=lang,
         beam_size=int(rcfg.get("beam_size", 5)),
         temperature=[0.0, 0.2, 0.4],
-        condition_on_previous_text=bool(rcfg.get("condition_on_previous_text", True)),
+        condition_on_previous_text=cond,
         initial_prompt=rcfg.get("initial_prompt") or None,
         hotwords=hotwords or None,
         vad_filter=True,
@@ -79,7 +88,7 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[
             t = s.start
             for p in parts:
                 e = t + dur * len(p) / n
-                lines.append(Line(t, e, p))
+                lines.append(Line(t + offset, e + offset, p))
                 t = e
             continue
         # 依字的時間組句：遇到「。！？」就斷句
@@ -91,12 +100,56 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[
             if w.word.strip()[-1:] in "。！？!?":
                 text = clean_text(cur)
                 if text and not is_hallucination(text):
-                    lines.append(Line(start, w.end, text))
+                    lines.append(Line(start + offset, w.end + offset, text))
                 cur, start = "", None
         if cur.strip():
             text = clean_text(cur)
             if text and not is_hallucination(text):
-                lines.append(Line(start, words[-1].end, text))
+                lines.append(Line(start + offset, words[-1].end + offset, text))
+    return lines
+
+
+def _filler(lines: list[Line]) -> list[bool]:
+    """不算內容的句子：同一句短句（4 字以內）出現 3 次以上（實例：每 30 秒只輸出「んんん」），
+    或同一句連續重複 3 次以上（實例：「なんかね外側もあるし」每秒一次、連續 1 分鐘）。"""
+    key = [re.sub(r"[\s、。！？!?…ー〜~]", "", ln.source) for ln in lines]
+    out = [not k or (len(k) <= 4 and key.count(k) >= 3) for k in key]
+    i = 0
+    while i < len(key):
+        j = i
+        while j + 1 < len(key) and key[j + 1] == key[i]:
+            j += 1
+        if j - i + 1 >= 3:
+            for k in range(i, j + 1):
+                out[k] = True
+        i = j + 1
+    return out
+
+
+def stuck_spans(lines: list[Line], total: float, min_gap: float = 20.0) -> list[tuple[float, float]]:
+    """精聽可能卡住的時段：兩句「有內容的句子」之間空了 min_gap 秒以上（沿用前文時，Whisper 偶爾會卡在
+    同一句上，後面整段都漏掉）。"""
+    content = [ln for ln, f in zip(lines, _filler(lines)) if not f]
+    spans, prev = [], 0.0
+    for ln in content + [Line(total, total, "")]:
+        if ln.start - prev >= min_gap:
+            spans.append((prev, ln.start))
+        prev = max(prev, ln.end)
+    return spans
+
+
+def _retry_stuck(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[Line]) -> list[Line]:
+    """卡住的時段改成「不沿用前文」重聽；重聽的字明顯比原本有內容的字多才替換。"""
+    total = audio.size / 16000
+    for a, b in stuck_spans(lines, total, float(rcfg.get("stuck_gap", 20.0))):
+        seg = audio[int(a * 16000):int(b * 16000)]
+        new = _transcribe(seg, engine, rcfg, lang, False, offset=a)
+        old = [ln for ln in lines if a <= (ln.start + ln.end) / 2 < b]
+        n_new = sum(len(ln.source) for ln, f in zip(new, _filler(new)) if not f)
+        n_old = sum(len(ln.source) for ln, f in zip(old, _filler(old)) if not f)
+        if n_new >= 2 * n_old + 10:
+            drop = {id(ln) for ln in old}
+            lines = sorted([ln for ln in lines if id(ln) not in drop] + new, key=lambda ln: ln.start)
     return lines
 
 
@@ -210,8 +263,8 @@ def run_refine(src: str, config_path: str | None = None, translate: bool = True)
     from .audio.file_source import load_audio
 
     cfg = load_config(config_path)
-    gpath = cfg.translate.get("glossary")
-    glossary, corrections = load_glossary(gpath), load_corrections(gpath)
+    gpath, auto = cfg.translate.get("glossary"), cfg.translate.get("auto_glossary")
+    glossary, corrections = load_glossary(gpath, auto), load_corrections(gpath, auto)
     path = Path(src)
     t0 = time.perf_counter()
     audio = load_audio(str(path))

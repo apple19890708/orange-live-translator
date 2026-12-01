@@ -61,7 +61,7 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_config()
-    glossary = load_glossary(cfg.translate.get("glossary"))
+    glossary = load_glossary(cfg.translate.get("glossary"), cfg.translate.get("auto_glossary"))
     tcfg = dict(cfg.translate)
     tcfg["model"] = args.model
     tcfg["temperature"] = 0.0

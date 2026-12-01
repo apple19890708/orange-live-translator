@@ -1,6 +1,7 @@
 """翻譯層介面。要換翻譯來源（本機 Ollama、雲端 API）只要改 config 的 translate.provider。"""
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from typing import Sequence
 
@@ -65,11 +66,26 @@ def build_user_prompt(text: str, context: Sequence[tuple[str, str]], glossary: d
     return "\n\n".join(parts)
 
 
+_TITLE_DROP = re.compile(r"^\(\d+\)\s*|\s*-\s*YouTube\s*$|#\S+")
+
+
+def clean_title(title: str, limit: int = 80) -> str:
+    """分頁標題 → 翻譯背景用的直播標題：去掉「- YouTube」、通知數「(3)」、hashtag，最多 limit 字。"""
+    t = _TITLE_DROP.sub(" ", title or "")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:limit]
+
+
 class Translator(ABC):
     def __init__(self, cfg, glossary: dict[str, str]):
         self.cfg = cfg
         self.glossary = glossary
         self.opencc = cfg.get("opencc") or None
+        self.topic = ""  # 直播標題（B2：translate.title_context 開啟時給 Sakura 當背景）
+
+    def set_topic(self, title: str) -> None:
+        """設定目前聽譯分頁的標題（關掉聽譯時給空字串）。"""
+        self.topic = clean_title(title)
 
     @abstractmethod
     def chat(self, system: str, user: str) -> str:
@@ -149,6 +165,17 @@ def build_translator(cfg, glossary: dict[str, str]) -> Translator:
             by_lang[lang] = _build_single(sub, glossary)
         return RoutingTranslator(cfg, glossary, by_lang, default)
     return _build_single(cfg, glossary)
+
+
+def build_partial_translator(cfg, glossary: dict[str, str]) -> Translator | None:
+    """暫定譯文（長句還沒講完時先翻的灰字）另用的模型（translate.partial_model）；沒設定＝和定稿同一個，回傳 None。"""
+    model = str(cfg.get("partial_model") or "").strip()
+    if not model:
+        return None
+    sub = dict(cfg)
+    sub["model"] = model
+    sub.pop("models", None)
+    return _build_single(sub, glossary)
 
 
 def _build_single(cfg, glossary: dict[str, str]) -> Translator:

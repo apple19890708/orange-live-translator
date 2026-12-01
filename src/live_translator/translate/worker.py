@@ -1,4 +1,8 @@
-"""翻譯工作執行緒：收定稿句子，附前文翻譯，發出 translated 事件。"""
+"""翻譯工作執行緒：收定稿句子，附前文翻譯，發出 translated 事件。
+
+長句還沒講完時（partial_translate_s 秒以上），空檔先翻「辨識中」的文字，發出帶譯文的 partial 事件（暫定譯文），
+定稿後照常整句重翻蓋掉。定稿永遠優先：有定稿在排隊就不翻暫定譯文。
+"""
 from __future__ import annotations
 
 import queue
@@ -17,8 +21,12 @@ _MEANINGFUL = re.compile(r"[\w぀-ヿ一-鿿]")
 
 class TranslationWorker:
     def __init__(self, translator: Translator, on_event: Callable[[SubtitleEvent], None],
-                 context_sentences: int = 4, memory_size: int = 0):
+                 context_sentences: int = 4, memory_size: int = 0,
+                 partial_translate_s: float = 0.0, partial_min_chars: int = 8,
+                 partial_translator: Translator | None = None):
         self.translator = translator
+        # 暫定譯文另用一個（較小、較快的）模型；None＝和定稿同一個（translate.partial_model）
+        self.partial_translator = partial_translator
         self.on_event = on_event
         self.context: deque[tuple[str, str]] = deque(maxlen=max(0, context_sentences))
         # 翻譯記憶：原文（正規化後）→ 第一次的譯文。0 = 關閉（預設；實測拉低翻譯分數，E43）
@@ -29,10 +37,30 @@ class TranslationWorker:
         self._thread: threading.Thread | None = None
         self.last_latency = 0.0
         self._retracted: set[int] = set()
+        # 暫定譯文：句子講超過 partial_translate_s 秒、而且比上次翻的多出 partial_min_chars 個字才翻；0 = 關閉
+        self.partial_s = max(0.0, float(partial_translate_s or 0))
+        self.partial_min_chars = max(1, int(partial_min_chars))
+        self._partial: SubtitleEvent | None = None
+        self._partial_lock = threading.Lock()
+        self._partial_done: dict[int, int] = {}   # 句子 id → 上次翻暫定譯文時的字數
+        self._finalized: deque[int] = deque(maxlen=200)
 
     def submit(self, ev: SubtitleEvent) -> None:
         self._retracted.discard(ev.id)  # 合併重聽失敗時，同一句會再送一次
+        self._finalized.append(ev.id)
+        with self._partial_lock:
+            if self._partial is not None and self._partial.id == ev.id:
+                self._partial = None
         self.q.put(ev)
+
+    def submit_partial(self, ev: SubtitleEvent) -> None:
+        """辨識中的長句：記下最新的一份，等翻譯空檔再翻（只留最新，不排隊）。"""
+        if self.partial_s <= 0 or ev.end - ev.start < self.partial_s or not ev.source:
+            return
+        if len(ev.source) - self._partial_done.get(ev.id, 0) < self.partial_min_chars:
+            return
+        with self._partial_lock:
+            self._partial = ev
 
     def retract(self, ev: SubtitleEvent) -> None:
         self._retracted.add(ev.id)
@@ -51,8 +79,9 @@ class TranslationWorker:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                ev = self.q.get(timeout=0.2)
+                ev = self.q.get(timeout=0.2 if self._partial is None else 0.05)
             except queue.Empty:
+                self._translate_partial()
                 continue
             if ev.id in self._retracted:
                 continue
@@ -65,6 +94,33 @@ class TranslationWorker:
                     break
             for item in self._translate(batch):
                 self.on_event(item)
+
+    def _translate_partial(self) -> None:
+        with self._partial_lock:
+            ev, self._partial = self._partial, None
+        if ev is None or ev.id in self._finalized or ev.id in self._retracted:
+            return
+        from .fillers import strip_ja_fillers
+
+        lang = ev.lang or "ja"
+        mt = strip_ja_fillers(ev.source) if lang == "ja" else ev.source
+        if len(mt) < self.partial_min_chars:
+            return
+        self._partial_done[ev.id] = len(ev.source)
+        while len(self._partial_done) > 50:
+            self._partial_done.pop(next(iter(self._partial_done)))
+        try:
+            tgt = (self.partial_translator or self.translator).translate(mt, list(self.context), lang)
+        except Exception:
+            return
+        # 有問題（殘留假名、吐出提示詞）就不顯示；翻譯途中已定稿也不顯示（定稿會整句重翻）
+        # 詞彙表指定保留原文的詞（例：ウタノ）不算殘留假名，和定稿譯文的檢查一致
+        keep = [v for k, v in (getattr(self.translator, "glossary", None) or {}).items() if k and v and k in mt]
+        if problems(tgt, mt, list(self.context), keep) or not _MEANINGFUL.search(tgt or ""):
+            return
+        if ev.id in self._finalized or ev.id in self._retracted:
+            return
+        self.on_event(SubtitleEvent(ev.id, "partial", ev.source, tgt, ev.start, ev.end, ev.lang))
 
     def _translate(self, batch: list[SubtitleEvent]) -> list[SubtitleEvent]:
         from .fillers import strip_ja_fillers
