@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "logs"
-END = datetime(2026, 12, 1, 23, 59)
+END = datetime(2026, 12, 11, 23, 59)   # 12-04 使用者決定延長一週
 
 
 def pid_alive(pid: int) -> bool:

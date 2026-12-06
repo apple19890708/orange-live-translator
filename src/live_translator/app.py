@@ -26,6 +26,23 @@ class _LoadingEngine:
         pass
 
 
+def apply_listen_lang(translator, lang: str) -> None:
+    """使用者手動選聽譯語言時才換翻譯模型（不自動判斷，12-07 使用者要求）：
+    英文＝只留英文模型（Sakura 立刻移出，省約 4.3GB）；日文＝只留日文模型並先載入；
+    自動＝和以前一樣以日文為主，英文模型用到才載入、用完 5 分鐘退出（E131）。"""
+    try:
+        if lang == "en":
+            translator.keep_only("en")
+            return
+        if lang == "ja":
+            translator.keep_only("ja")
+        else:
+            translator.set_main("ja")
+        translator.warmup()
+    except Exception as e:  # noqa: BLE001  換模型失敗不影響字幕，下一句會自動載入
+        print(f"[translate] 切換翻譯模型失敗：{e!r}")
+
+
 def open_recording(keep: int, same_name_as=None, keep_flagged: int = 200):
     """把這次聽到的聲音存成 logs/live-時間.pcm（16kHz 單聲道 16 位元），只留最近 keep 個。
     檔名和字幕紀錄 .srt 相同，字幕時間就是音檔裡的秒數，方便回放比對聽錯的地方。
@@ -287,8 +304,16 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
 
         threading.Thread(target=work, daemon=True).start()
 
+    def switch_translate_models(lang: str) -> None:
+        if screen_state["reader"] is not None:
+            return   # 畫面翻譯中：翻譯模型由畫面翻譯的語言決定
+        apply_listen_lang(translator, lang)
+
     def on_language(lang: str) -> None:
+        changed = lang != state["language"]
         state["language"] = lang
+        if changed:
+            threading.Thread(target=switch_translate_models, args=(lang,), daemon=True).start()
         r = recognizer_holder.get("r")
         if r:
             r.engine.set_language(lang)
@@ -361,13 +386,17 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             eid = screen_state["next_id"]
         return eid * 100 if segmenter.enabled else eid
 
-    def on_screen_text(text: str, kind: str) -> None:
+    def on_screen_text(text: str, kind: str, lang: str = "ja") -> None:
         prev = screen_state["last"]
         if kind == "extend" and prev is not None:
             # 字還沒打完就先讀到半句：收回半句，改翻完整的這一句
-            deliver(SubtitleEvent(prev.id, "retract", prev.source, "", prev.start, prev.end, "ja"))
+            deliver(SubtitleEvent(prev.id, "retract", prev.source, "", prev.start, prev.end, prev.lang))
+        if lang != screen_state.get("lang"):
+            # 遊戲的語言（日文／英文）變了：用不到的翻譯模型移出顯示記憶體，讓給遊戲
+            screen_state["lang"] = lang
+            threading.Thread(target=translator.keep_only, args=(lang,), daemon=True).start()
         t = screen_time()
-        ev = SubtitleEvent(screen_id(), "final", text, "", t, t + 0.5, "ja")
+        ev = SubtitleEvent(screen_id(), "final", text, "", t, t + 0.5, lang)
         screen_state["last"] = ev
         print(f"[screen] {text}")
         deliver(ev)
@@ -385,6 +414,23 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             screen_state["asr_unloaded"] = True
             print("[screen] 已釋放語音辨識模型")
 
+    def screen_lang() -> str:
+        """畫面翻譯讀哪個語言：系統匣選的，沒選過就用 config 的 screen.language。"""
+        win = overlay_holder.get("win")
+        return (win.screen_lang() if win is not None else None) or str(screen_cfg.get("language", "ja"))
+
+    def on_screen_lang(lang: str) -> None:
+        """系統匣「遊戲是日文／英文」。"""
+        reader = screen_state["reader"]
+        print(f"[screen] 遊戲語言：{lang}")
+        if reader is None:
+            return
+        reader.set_lang(lang)
+        screen_state["last"] = None
+        if lang != screen_state.get("lang"):
+            screen_state["lang"] = lang
+            threading.Thread(target=translator.keep_only, args=(lang,), daemon=True).start()
+
     def on_screen(rect) -> None:
         """字幕視窗的系統匣呼叫：rect＝要讀的區域（實體像素）；None＝停止畫面翻譯。"""
         from .user_state import save_state
@@ -395,7 +441,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             if reader is None:
                 return
             screen_state["reader"] = None
-            screen_state["last"] = None
+            screen_state["last"] = screen_state["lang"] = None
             threading.Thread(target=reader.stop, daemon=True).start()
             save_state(screen_mode=False)
             set_paused(screen_state["paused"])
@@ -420,7 +466,11 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                 if win is not None:
                     win.set_screen_active(False)
 
-        reader = ScreenReader(rect, on_screen_text, screen_cfg, on_status=status)
+        lang = screen_lang()
+        reader = ScreenReader(rect, on_screen_text, {**screen_cfg, "language": lang}, on_status=status)
+        # 只留這個語言的翻譯模型（例：英文遊戲不留 Sakura 的 6GB）；開程式時 boot 也會看這個
+        screen_state["lang"] = lang
+        threading.Thread(target=translator.keep_only, args=(lang,), daemon=True).start()
         screen_state["reader"] = reader
         if screen_state["paused"]:
             reader.paused.set()
@@ -442,7 +492,12 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         notify_holder["fn"] = notify
         try:
             notify("載入翻譯模型…")
-            translator.warmup()
+            if screen_state["reader"] is not None and screen_state.get("lang") not in (None, "ja"):
+                translator.keep_only(screen_state["lang"])   # 接著讀英文遊戲：不先載入日文翻譯模型
+            elif state["language"] == "en":
+                translator.keep_only("en")   # 聽譯語言選英文：不先載入日文翻譯模型（E131）
+            else:
+                translator.warmup()
             if screen_state["reader"] is not None and screen_cfg.get("unload_asr", True):
                 # 上次結束時在畫面翻譯：先不載入語音辨識（停止畫面翻譯時才載入）
                 engine = _LoadingEngine(state["language"])
@@ -592,6 +647,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         open_onboarding()
     # 畫面翻譯：上次結束時開著，這次就接著讀同一塊區域（boot 看到就不載入語音辨識）
     win.on_screen = on_screen
+    win.on_screen_lang = on_screen_lang
+    win.show_screen_lang(screen_lang())
     if not file and load_state().get("screen_mode") and win.screen_region():
         win._set_screen(True)
     threading.Thread(target=boot, args=(win.set_status,), daemon=True).start()

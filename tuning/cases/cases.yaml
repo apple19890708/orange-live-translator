@@ -127,3 +127,10 @@
   audio: audio/c15_smabura.pcm
   # E86（11-27）：自動詞彙表加 スマブラ→明星大亂鬥 後改成正式檢查；「大亂斗」是 OpenCC 轉錯（已加修正表）
   tgt_not_contains: [。。, 超，級, 智慧摔跤, 大亂斗]
+
+- id: C16
+  title: 日文「どういうこと」被判斷成英文，聽成「Do it, do it」「Do it all」，譯成「做吧，做吧」（11-29 直播 16:50～17:50，12-01 分析錄音發現）
+  issue: I25
+  audio: audio/c16_doiukoto.pcm
+  asr_not_contains: [Do it, Thank you, There we go]   # 笑聲「へへへ」被判成英文聽成 Thank you（lang_switch_min_s 關閉時 5 次，E119）
+  tgt_not_contains: [做吧]

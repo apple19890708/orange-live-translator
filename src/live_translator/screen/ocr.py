@@ -1,4 +1,4 @@
-"""讀出畫面截圖裡的日文。
+"""讀出畫面截圖裡的日文或英文。
 
 做法（11-30 用合成的遊戲對話框量過）：
 1. 用 RapidOCR 的「找文字位置」模型（已安裝，處理器上跑）找出每一行字的位置。
@@ -6,6 +6,8 @@
 2. 太長的一行在字與字的空隙切成幾段（manga-ocr 會把圖縮成 224×224，太長的行會被擠壞）。
 3. 每一段用 manga-ocr（Hugging Face kha-white/manga-ocr-base，專門讀漫畫、遊戲的日文）讀出文字，
    同一行接起來，各行再接成一句。
+4. 英文（12-03 E126）：RapidOCR 自己的讀字模型（安裝時已附，處理器上跑）讀英文幾乎全對、每次約 0.07 秒，
+   不需要 manga-ocr。它讀日文時只讀得出漢字、假名幾乎都掉，所以也拿來判斷這一框是不是英文。
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ import numpy as np
 
 MODEL = "kha-white/manga-ocr-base"
 JA = re.compile(r"[ぁ-んァ-ヺ一-鿿々]")
+LATIN = re.compile(r"[A-Za-z]")
+LANGS = ("auto", "ja", "en")
 
 
 def post(text: str) -> str:
@@ -66,6 +70,23 @@ def split_long(crop: np.ndarray, ratio: float = 4.0) -> list[np.ndarray]:
     return [crop[:, a:b] for a, b in zip(cuts, cuts[1:]) if b - a > 4]
 
 
+def guess_lang(reads: list[tuple[str, float]]) -> str:
+    """用 RapidOCR 讀出的（文字, 行的寬高比）判斷這一框是英文還是日文。
+
+    RapidOCR 讀日文時假名幾乎都讀不出來（「Bossをたおした！」→「Boss！」），所以英文的條件是：
+    沒有漢字假名、至少兩個英文字母，而且讀出的字數夠多（英文每個字母窄，字數約是寬高比的 1.8～2.8 倍；
+    日文被吃掉假名後最多 1 倍，12-03 量測）。太短的框（翻頁游標「▼」、圖示）不算。
+    """
+    en = 0
+    for text, aspect in reads:
+        if aspect < 1.5:
+            continue
+        if JA.search(text) or len(LATIN.findall(text)) < 2 or len(text) < 1.3 * aspect:
+            return "ja"
+        en += 1
+    return "en" if en else "ja"
+
+
 def order_lines(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
     """(x0, y0, x1, y1) 依閱讀順序排：先上到下；中心高度差不到半行的算同一行，同一行左到右。"""
     rows: list[list[tuple[int, int, int, int]]] = []
@@ -81,24 +102,65 @@ def order_lines(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, 
 
 
 class ScreenOcr:
-    """找文字位置（RapidOCR）＋讀字（manga-ocr）。第一次載入約 5～10 秒。"""
+    """找文字位置（RapidOCR）＋讀字（日文 manga-ocr、英文 RapidOCR）。
 
-    def __init__(self, device: str | None = None, min_height: int = 10):
-        import torch
+    lang：ja／en（系統匣「遊戲是日文／英文」，只跑那個語言）／auto（每一框兩種都試，命令列試讀用）。
+    manga-ocr（約 450MB、載入 5～10 秒、佔約 0.8GB 記憶體）只在讀日文時才載入：玩英文遊戲不會載入。
+    """
+
+    def __init__(self, device: str | None = None, min_height: int = 10, threads: int = 4,
+                 lang: str = "ja", notify=None):
         from rapidocr_onnxruntime import RapidOCR
-        from transformers import AutoTokenizer, VisionEncoderDecoderModel, ViTImageProcessor
 
-        self.torch = torch
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.det = RapidOCR()
+        self.lang = lang if lang in LANGS else "auto"
+        self.threads = threads
+        self.notify = notify or (lambda s: None)
+        self.device = device
+        self.model = None
+        self.ja_error: Exception | None = None
+        # 讀字在處理器上跑時預設會用滿所有核心（24 核時讀字那一下約 97%），遊戲會卡；
+        # 限制成 threads 個（screen.ocr_threads，12-03 E125）。0＝不限制。
+        opts = {"intra_op_num_threads": threads, "inter_op_num_threads": 1} if threads > 0 else {}
+        self.det = RapidOCR(**opts)
         # 預設會把截圖放大到短邊 736 像素才找（對話框只有兩三百像素高，要 0.37 秒）；
         # 改成只在長邊超過 960 時縮小：0.04 秒，找到的行一樣（11-30 量測）
         self.det.text_det.limit_type, self.det.text_det.limit_side_len = "max", 960
+        self.min_height = min_height
+        if self.lang == "ja":
+            self.load_ja()
+
+    def set_lang(self, lang: str) -> None:
+        """換遊戲語言。換成英文時釋放日文讀字模型（省約 0.8GB 記憶體）；換回日文時下一次讀字才重新載入。"""
+        self.lang = lang if lang in LANGS else "ja"
+        self.ja_error = None
+        if self.lang == "en":
+            self.close()
+
+    def load_ja(self) -> None:
+        """載入日文讀字模型 manga-ocr（第一次會從 Hugging Face 下載約 450MB）。"""
+        if self.model is not None:
+            return
+        import torch
+        from transformers import AutoTokenizer, VisionEncoderDecoderModel, ViTImageProcessor
+
+        self.notify("載入日文讀字模型…（第一次會下載約 450MB）")
+        self.torch = torch
+        self.device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        # torch 的設定是整個程式共用的，所以只在讀字用處理器時才設（語音辨識在顯示卡上，不受影響）
+        if self.threads > 0 and self.device == "cpu":
+            torch.set_num_threads(self.threads)
         self.proc = ViTImageProcessor.from_pretrained(MODEL)
         # 只用來解碼，不需要 MeCab 斷詞（避免另外安裝 fugashi）
         self.tok = AutoTokenizer.from_pretrained(MODEL, word_tokenizer_type="basic")
         self.model = VisionEncoderDecoderModel.from_pretrained(MODEL).to(self.device).eval()
-        self.min_height = min_height
+        self.notify("")
+
+    def read_latin(self, crop: np.ndarray) -> tuple[str, float]:
+        """RapidOCR 讀一行（英文用）。"""
+        res, _ = self.det(crop, use_det=False, use_cls=False, use_rec=True)
+        if not res:
+            return "", 0.0
+        return str(res[0][0]).strip(), float(res[0][1])
 
     def find_lines(self, img: np.ndarray) -> list[tuple[int, int, int, int]]:
         res, _ = self.det(img, use_det=True, use_cls=False, use_rec=False)
@@ -136,9 +198,27 @@ class ScreenOcr:
             res.append((post(text), float(p.mean()) if p.size else 0.0))
         return res
 
-    def read(self, img: np.ndarray, ratio: float = 4.0) -> tuple[str, float, int]:
-        """讀整塊區域，回傳（文字, 最低信心, 行數）。"""
+    def read(self, img: np.ndarray, ratio: float = 4.0) -> tuple[str, float, int, str]:
+        """讀整塊區域，回傳（文字, 最低信心, 行數, 語言 ja／en）。"""
         lines = self.find_lines(img)
+        lang = self.lang
+        if lang != "ja" and lines:
+            quick = [self.read_latin(img[y0:y1, x0:x1]) for x0, y0, x1, y1 in lines]
+            if lang == "auto":
+                lang = guess_lang([(t, (x1 - x0) / max(1, y1 - y0))
+                                   for (t, _c), (x0, y0, x1, y1) in zip(quick, lines)])
+            if lang == "en":
+                kept = [(t, c) for t, c in quick if len(LATIN.findall(t)) >= 2 and not JA.search(t)]
+                text = " ".join(t for t, _c in kept)
+                return text, (min(c for _t, c in kept) if kept else 0.0), len(lines), "en"
+        if self.ja_error is not None:
+            return "", 0.0, len(lines), "ja"
+        try:
+            self.load_ja()
+        except Exception as e:  # noqa: BLE001  套件沒裝、下載失敗：英文照常讀，日文告訴使用者一次就好
+            self.ja_error = e
+            self.notify(f"日文讀字模型無法載入：{e}")
+            return "", 0.0, len(lines), "ja"
         pieces: list[np.ndarray] = []
         owner: list[int] = []
         for i, (x0, y0, x1, y1) in enumerate(lines):
@@ -152,10 +232,12 @@ class ScreenOcr:
             texts[i] += t
             conf = min(conf, c)
         text = "".join(t for t in texts if JA.search(t))
-        return text, (conf if reads else 0.0), len(lines)
+        return text, (conf if reads else 0.0), len(lines), "ja"
 
     def close(self) -> None:
-        del self.model
+        if self.model is None:
+            return
+        self.model = None
         if self.device == "cuda":
             self.torch.cuda.empty_cache()
 
@@ -167,8 +249,8 @@ def run_ocr(paths: list[str], config_path: str | None = None, translate: bool = 
     from PIL import Image
 
     t0 = time.monotonic()
-    ocr = ScreenOcr()
-    print(f"[ocr] 載入 {time.monotonic() - t0:.1f}s（{ocr.device}）")
+    ocr = ScreenOcr(lang="auto")
+    print(f"[ocr] 載入 {time.monotonic() - t0:.1f}s")
     tr = None
     if translate:
         from ..config import load_config, load_glossary
@@ -181,9 +263,9 @@ def run_ocr(paths: list[str], config_path: str | None = None, translate: bool = 
         img = np.array(Image.open(p).convert("RGB"))
         ocr.read(img)   # 第一次比較慢，先暖機
         t = time.monotonic()
-        text, conf, n = ocr.read(img)
-        print(f"{p}：{n} 行，信心 {conf:.2f}，{time.monotonic() - t:.2f}s")
-        print(f"  日：{text}")
+        text, conf, n, lang = ocr.read(img)
+        print(f"{p}：{n} 行，{lang}，信心 {conf:.2f}，{time.monotonic() - t:.2f}s")
+        print(f"  原文：{text}")
         if tr is not None and text:
             t = time.monotonic()
-            print(f"  中：{tr.translate(text)}（{time.monotonic() - t:.2f}s）")
+            print(f"  中：{tr.translate(text, lang=lang)}（{time.monotonic() - t:.2f}s）")

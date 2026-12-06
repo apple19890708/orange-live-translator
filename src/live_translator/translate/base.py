@@ -121,6 +121,12 @@ class Translator(ABC):
     def unload(self) -> None:
         """釋放模型佔用的資源；雲端 API 不需要。"""
 
+    def keep_only(self, lang: str) -> None:
+        """只留翻這個語言的模型，其他移出顯示記憶體（只有一個模型時不用做事）。"""
+
+    def set_main(self, lang: str) -> None:
+        """指定主要語言（它的模型用完留久一點）；只有一個模型時不用做事。"""
+
     def all_models(self) -> list[str]:
         m = getattr(self, "model", "")
         return [m] if m else []

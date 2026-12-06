@@ -332,6 +332,10 @@ def test_zhi_conversion_fix():
     assert fix_tw_terms("我隻是說說") == "我只是說說"
     assert fix_tw_terms("一隻有翅膀的鳥") == "一隻有翅膀的鳥"
     assert fix_tw_terms("那隻貓") == "那隻貓"
+    assert fix_tw_terms("這隻能用心眼看吧") == "這只能用心眼看吧"
+    assert fix_tw_terms("那隻要知道名字就好") == "那只要知道名字就好"
+    assert fix_tw_terms("這隻是我的貓") == "這隻是我的貓"
+    assert fix_tw_terms("質量真不錯") == "品質真不錯"
 
 
 def test_tw_fix_dalouandou():
@@ -510,6 +514,8 @@ def test_worker_repairs_leaked_or_kana_output():
     assert problems("拿到VIP門票的人", "ビップ席") == []
     assert problems("好辣", "spicy") == []
     assert problems("ウタノ要來啦！", "ウタノが来る", allowed=["ウタノ"]) == []   # 詞彙表刻意保留的假名
+    ctx2 = [("拡大できない", "不能放大啊"), ("写真一枚", "就是給我一張照片")]
+    assert problems("不能放大啊 就是給我一張照片 電線杆", "電柱", ctx2) == ["leak"]   # 抄了兩句不同的前文
 
     class T:
         def translate(self, text, ctx=(), lang="ja"):
@@ -957,6 +963,44 @@ def test_refine_stuck_spans_repeat_loop():
     lines = [Line(0, 2, "今地下室見たらさ")] + [Line(5 + k, 6 + k, "なんかね外側もあるし") for k in range(40)] + \
         [Line(50, 52, "反射式とか対流式とかあるんだ")]
     assert stuck_spans(lines, 60) == [(2, 50)]
+
+
+def test_refine_live_gaps():
+    """即時有內容、精聽同一段沒有字的時段才算漏聽；精聽有聽到、即時太短（語助詞）都不算；相鄰的合併。"""
+    from live_translator.refine import Line, live_gaps
+
+    refined = [Line(0, 3, "今日はよろしくお願いします"), Line(20, 23, "ありがとうございました")]
+    live = [Line(0.2, 3.0, "今日はよろしくお願いします"),     # 精聽有
+            Line(8.0, 10.0, "一応ねちょこちょこやってる"),    # 精聽沒有
+            Line(10.5, 12.0, "切りに行くんだけど"),           # 緊接著，合併
+            Line(15.0, 15.5, "うん"),                         # 太短
+            Line(20.1, 22.9, "ありがとうございました")]
+    assert live_gaps(refined, live) == [(8.0, 12.0)]
+    assert live_gaps(refined + [Line(8, 12, "一応ねちょこちょこやってる切りに行く")], live) == []
+
+
+def test_refine_fill_skips_shouts():
+    """補漏聽時不補叫聲（人工字幕不寫，補了只會多字）。"""
+    from live_translator.refine import _shout
+
+    assert all(_shout(t) for t in ["わー", "ウォーウォー", "イテテテテ", "ウホホホ"])
+    assert not any(_shout(t) for t in ["全然違う", "違うよー", "こっちだ", "エヴィバーディー"])
+
+
+def test_refine_collapse_repeats():
+    """精聽同一句長句連續吐好幾次只留第一句；短句（口號）和不連續的重複不動。"""
+    from live_translator.refine import Line, collapse_repeats
+
+    loop = [Line(1188.7 + k, 1189.7 + k, "寝て起きたら直ってるかな?") for k in range(14)]
+    lines = [Line(1187.7, 1188.7, "嬉しい")] + loop + [Line(1205, 1206, "よし"), Line(1210, 1212, "寝て起きたら直ってるかな?")]
+    out = collapse_repeats(lines)
+    assert [ln.source for ln in out] == ["嬉しい", "寝て起きたら直ってるかな?", "よし", "寝て起きたら直ってるかな?"]
+    assert out[1].start == 1188.7
+    chant = [Line(k, k + 1, "がんばれ！") for k in range(5)]
+    assert collapse_repeats(chant) == chant
+    # 11-29 直播真的連說 3 次（即時字幕也聽到 3 句），不能合掉
+    three = [Line(1078.1, 1080.2, "大丈夫ですか?"), Line(1080.2, 1082.6, "大丈夫ですか?"), Line(1083.8, 1086.2, "大丈夫ですか?")]
+    assert collapse_repeats(three) == three
 
 
 def test_quality_hymt_context_leak():
@@ -1673,6 +1717,13 @@ def test_screen_change_gate_and_tracker():
     assert tr.update("我已經決定了", 3.0) is None                  # 沒有假名（例：讀到自己的中文字幕）
     assert tr.update("3", 3.0) is None
     assert tr.update("駅前に新しいカフェができた", 20.0) == "new"
+    # 英文遊戲：要有英文單字才翻；只差標點不重翻；讀到中文不翻
+    en = TextTracker()
+    assert en.update("Where should we go today?", 0, "en") == "new"
+    assert en.update("Where should we go today", 0.5, "en") is None
+    assert en.update("Where should we go today? I heard a new café", 1.0, "en") == "extend"
+    assert en.update("我已經決定了", 2.0, "en") is None
+    assert en.update("120", 2.0, "en") is None
 
 
 def test_screen_ocr_helpers():
@@ -1725,10 +1776,11 @@ def test_screen_reader_step():
     class FakeOcr:
         def read(self, img, ratio=4.0):
             reads.append(1)
-            return texts["t"][0], texts["t"][1], 1
+            lang = "ja" if any(ord(c) > 0x3000 for c in texts["t"][0]) else "en"
+            return texts["t"][0], texts["t"][1], 1, lang
 
     got = []
-    r = ScreenReader((0, 0, 200, 40), lambda t, k: got.append((t, k)), {"settle": 0.3},
+    r = ScreenReader((0, 0, 200, 40), lambda t, k, lang: got.append((t, k)), {"settle": 0.3},
                      grab_fn=lambda rect: frames["img"], ocr_factory=FakeOcr)
     r.load()
     for i in range(6):
@@ -1745,6 +1797,202 @@ def test_screen_reader_step():
     for i in range(12, 18):
         r.step(i * 0.25)
     assert got[-1] == ("駅前に新しいカフェができた", "new")
+    frames["img"] = np.full((40, 200, 3), 30, np.uint8)
+    texts["t"] = ("Press [E] to open the chest.", 0.95)
+    for i in range(18, 24):
+        r.step(i * 0.25)
+    assert got[-1] == ("Press [E] to open the chest.", "new")
+
+def test_screen_reader_ocr_threads(monkeypatch):
+    """讀字的處理器執行緒上限（screen.ocr_threads，預設 4）會傳給讀字模型。"""
+    import live_translator.screen.ocr as ocr_mod
+    from live_translator.screen.reader import ScreenReader
+
+    seen = []
+
+    class FakeOcr:
+        def __init__(self, threads=None, lang=None, notify=None):
+            seen.append((threads, lang))
+
+    monkeypatch.setattr(ocr_mod, "ScreenOcr", FakeOcr)
+    ScreenReader((0, 0, 10, 10), lambda t, k, lang: None).load()
+    ScreenReader((0, 0, 10, 10), lambda t, k, lang: None, {"ocr_threads": 0, "language": "en"}).load()
+    assert seen == [(4, "ja"), (0, "en")]
+
+
+def test_screen_switch_language():
+    """系統匣換遊戲語言：在讀字的執行緒套用、換成英文時釋放日文讀字模型、畫面上這句用新語言重讀。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import ScreenOcr
+    from live_translator.screen.reader import ScreenReader
+
+    calls = []
+
+    class FakeOcr:
+        lang = "ja"
+
+        def set_lang(self, lang):
+            calls.append(lang)
+            self.lang = lang
+
+        def read(self, img, ratio=4.0):
+            return ("今日はいい天気だね", 0.9, 1, "ja") if self.lang == "ja" else ("What a nice day", 0.9, 1, "en")
+
+    got = []
+    r = ScreenReader((0, 0, 10, 10), lambda t, k, lang: got.append((t, lang)), {"settle": 0.3},
+                     grab_fn=lambda rect: np.zeros((10, 10, 3), np.uint8), ocr_factory=FakeOcr)
+    r.load()
+    for i in range(4):
+        r.step(i * 0.25)
+    r.set_lang("en")
+    assert calls == []                     # 還沒輪到讀字的執行緒
+    for i in range(4, 8):
+        r.step(i * 0.25)
+    assert calls == ["en"] and got == [("今日はいい天気だね", "ja"), ("What a nice day", "en")]
+
+    o = object.__new__(ScreenOcr)
+    o.lang, o.model, o.ja_error, o.device = "ja", object(), OSError(), "cpu"
+    o.set_lang("en")
+    assert o.lang == "en" and o.model is None and o.ja_error is None
+
+
+def test_screen_ocr_english(monkeypatch):
+    """畫面翻譯英文遊戲：RapidOCR 讀出的字判斷語言；英文不載入日文讀字模型；日文模型載入失敗只通知一次。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import ScreenOcr, guess_lang
+
+    # （RapidOCR 讀出的文字, 行的寬高比），數字取自 12-03 合成對話框量測
+    assert guess_lang([("Where should we go today? I heard a new café", 19.0)]) == "en"
+    assert guess_lang([("HP restored by 120! You obtained a Silver Key x2.", 27.0), ("▼", 1.0)]) == "en"
+    assert guess_lang([("Boss！", 8.2), ("OK、", 7.1)]) == "ja"          # 假名被吃掉，剩下的字太少
+    assert guess_lang([("、！", 10.0), ("", 12.0)]) == "ja"
+    assert guess_lang([("HP120回復L！", 9.1)]) == "ja"
+    assert guess_lang([("▼", 1.0)]) == "ja"
+
+    o = object.__new__(ScreenOcr)
+    o.lang, o.model, o.ja_error, o.ratio = "auto", None, None, 4.0
+    notes, loads = [], []
+    o.notify = notes.append
+    lines = {"v": [(0, 0, 140, 20), (0, 25, 130, 45)]}
+    quick = {"v": [("I'll protect you", 0.97), ("no matter what.", 0.9)]}
+    o.find_lines = lambda img: lines["v"]
+    o.read_latin = lambda crop: quick["v"].pop(0)
+
+    def fail():
+        loads.append(1)
+        raise OSError("沒有網路")
+
+    o.load_ja = fail
+    img = np.zeros((50, 400, 3), np.uint8)
+    assert o.read(img) == ("I'll protect you no matter what.", 0.9, 2, "en")
+    assert loads == []
+    quick["v"] = [("俺決。", 0.9), ("前絶对守。", 0.9)]
+    assert o.read(img) == ("", 0.0, 2, "ja")
+    quick["v"] = [("俺決。", 0.9), ("前絶对守。", 0.9)]
+    assert o.read(img) == ("", 0.0, 2, "ja")
+    assert loads == [1] and len(notes) == 1 and "無法載入" in notes[0]
+
+
+def test_router_keep_only():
+    """畫面翻譯換語言：只留這個語言用的翻譯模型，其他的移出顯示記憶體。"""
+    from live_translator.translate.base import Translator
+    from live_translator.translate.router import RoutingTranslator
+
+    unloaded = []
+
+    class Fake(Translator):
+        def __init__(self, model):
+            self.model = model
+
+        def chat(self, system, user):
+            return ""
+
+        def unload(self):
+            unloaded.append(self.model)
+
+    sakura, hymt = Fake("sakura"), Fake("hymt")
+    r = object.__new__(RoutingTranslator)
+    r.cfg, r.by_lang, r.default = {}, {"ja": sakura}, hymt
+    r.keep_only("en")
+    assert unloaded == ["sakura"]
+    r.keep_only("ja")
+    assert unloaded == ["sakura", "hymt"]
+
+
+def test_screen_load_error_message():
+    """沒裝畫面翻譯套件時，告訴使用者重新執行安裝.bat 補裝，而不是丟出看不懂的模組名稱。"""
+    from live_translator.screen.reader import load_error_message
+
+    assert "安裝.bat" in load_error_message(ModuleNotFoundError("No module named 'rapidocr_onnxruntime'"))
+    assert load_error_message(RuntimeError("壞了")) == "畫面翻譯無法啟動：壞了"
+
+
+def test_apply_listen_lang():
+    """手動選聽譯語言才換翻譯模型（E131）：英文只留英文模型、不載入 Sakura；日文只留日文並先載入；自動以日文為主。"""
+    from live_translator.app import apply_listen_lang
+
+    class T:
+        def __init__(self):
+            self.calls = []
+
+        def keep_only(self, lang):
+            self.calls.append(("keep_only", lang))
+
+        def set_main(self, lang):
+            self.calls.append(("set_main", lang))
+
+        def warmup(self):
+            self.calls.append(("warmup",))
+
+    for lang, want in [("en", [("keep_only", "en")]),
+                       ("ja", [("keep_only", "ja"), ("warmup",)]),
+                       ("auto", [("set_main", "ja"), ("warmup",)])]:
+        t = T()
+        apply_listen_lang(t, lang)
+        assert t.calls == want, lang
+
+    class Broken(T):
+        def keep_only(self, lang):
+            raise RuntimeError("Ollama 沒開")
+
+    apply_listen_lang(Broken(), "en")   # 換模型失敗不能讓程式當掉
+
+
+def test_router_keep_alive_other():
+    """主要語言的模型用完留 30 分；偶爾才用的另一個模型只留 5 分（E130），送給 Ollama 的請求要帶這個值。"""
+    from live_translator.translate.base import build_translator
+
+    cfg = {"model": "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0",
+           "models": {"ja": "hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS"}}
+    r = build_translator(cfg, {})
+    sakura, hymt = r.by_lang["ja"], r.default
+    assert (sakura.keep_alive, hymt.keep_alive) == ("30m", "5m")
+
+    sent = []
+
+    class Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"message": {"content": "好"}, "response": "好"}
+
+    class Client:
+        def post(self, url, json=None, timeout=None):
+            sent.append(json)
+            return Resp()
+
+    sakura.client = hymt.client = Client()
+    sakura.chat("s", "u")
+    hymt.chat("s", "u")
+    assert [b["keep_alive"] for b in sent] == ["30m", "5m"]
+
+    r.keep_only("en")          # 畫面翻譯換成英文遊戲：Hy-MT2 變主要（送出的移出請求由假連線接走）
+    assert (sakura.keep_alive, hymt.keep_alive) == ("5m", "30m")
+    r2 = build_translator({**cfg, "keep_alive": "1h", "keep_alive_other": "2m"}, {})
+    assert (r2.by_lang["ja"].keep_alive, r2.default.keep_alive) == ("1h", "2m")
 
 
 def test_flags_record_and_clip(tmp_path):
@@ -1878,3 +2126,57 @@ def test_merge_revision_keeps_edges():
     assert m("たくさんあったんですけど、", "たくさんあったんですけど、台") == "たくさんあったんですけど、"
     assert m("アマゾン等で買えますので、", "アマゾン等でね、買えますので、") == "アマゾン等でね、買えますので、"
     assert m("えー、また。", "えっと、一") == "えー、また。"   # 對錯位置
+
+
+def test_short_utterance_cannot_switch_language():
+    """短句被判成英文時不切換語言（I25：「どういうこと」聽成「Do it, do it」），夠長的句子才切。"""
+    import numpy as np
+
+    from live_translator.asr.streamer import WhisperEngine
+
+    class FakeModel:
+        def detect_language(self, audio):
+            return "en", 0.9, [("en", 0.9), ("ja", 0.1)]
+
+    eng = object.__new__(WhisperEngine)
+    eng.language, eng.allowed, eng.current_lang, eng.model = "auto", ["ja", "en"], "ja", FakeModel()
+    eng.switch_min_s = 2.5
+    assert eng.detect(np.zeros(16000 * 2, np.float32)) == "ja"
+    assert eng.detect(np.zeros(16000 * 3, np.float32)) == "en"
+    eng.current_lang, eng.switch_min_s = "ja", 0.0
+    assert eng.detect(np.zeros(16000 * 2, np.float32)) == "en"   # 0 = 舊行為
+
+
+def test_refine_translate_lookahead():
+    """精聽翻譯：下一句緊接著（間隔 ≤ translate_lookahead_s）時，和下一句一起翻、取第一行；隔太久或最後一句照常翻。"""
+    from live_translator.config import Config
+    from live_translator.refine import Line, translate_lines
+
+    class Tr(FakeTranslator):
+        def chat(self, system, user):
+            return "1|看了下一句才懂\n2|下一句" if "1|" in user else "普通譯文"
+
+    lines = [Line(0, 1, "着くじゃん"), Line(2, 3, "駅に"), Line(10, 11, "おわり")]
+    translate_lines(lines, Tr(None), Config({"translate": {}, "refine": {"translate_lookahead_s": 3}}))
+    assert [ln.target for ln in lines] == ["看了下一句才懂", "普通譯文", "普通譯文"]
+    lines = [Line(0, 1, "着くじゃん"), Line(2, 3, "駅に")]
+    translate_lines(lines, Tr(None), Config({"translate": {}, "refine": {"translate_lookahead_s": 0}}))
+    assert [ln.target for ln in lines] == ["普通譯文", "普通譯文"]   # 0 = 關閉
+
+
+def test_refine_translate_uses_stream_titles():
+    """精聽翻譯：依每句的時間，把錄音旁 .meta.json 記的直播標題給翻譯當背景（和即時模式一樣，E95）。"""
+    from live_translator.config import Config
+    from live_translator.refine import Line, translate_lines
+
+    seen = []
+
+    class Tr(FakeTranslator):
+        def chat(self, system, user):
+            seen.append(self.topic)
+            return "譯文"
+
+    lines = [Line(1, 2, "今日は歌います"), Line(50, 51, "次の曲です"), Line(120, 121, "台湾の話をします")]
+    titles = [(0.0, "(4) 【歌枠】うたう #ウタノライブ - YouTube"), (100.0, "雑談 - YouTube")]
+    translate_lines(lines, Tr(None), Config({"translate": {}, "refine": {"translate_lookahead_s": 0}}), titles)
+    assert seen == ["【歌枠】うたう", "【歌枠】うたう", "雑談"]

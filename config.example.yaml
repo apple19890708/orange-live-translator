@@ -14,6 +14,7 @@ asr:
   compute_type: int8_float16   # 顯示記憶體不足可改 int8
   language: auto               # auto（自動判斷）、ja（只聽日文）、en（只聽英文）
   languages: [ja, en]          # auto 時只在這些語言中判斷
+  lang_switch_min_s: 2.5       # auto 時：比這更短（秒）的句子不能讓語言切換。短的笑聲、驚呼常被誤判成英文（「へへへ」→「Thank you.」，I25）；多段基準持平，12-02 使用者決定打開（E119）；0 = 關閉
   vad_threshold: 0.5           # 0～1，越高越不容易把背景音當人聲
   vad_mode: stateful           # stateful＝連續偵測，保留前後狀態（漏聽較少，E67／E70）；window＝每次重算最近 1 秒（舊做法）
   vad_end_threshold: 0.8       # stateful 專用：「還在說話」的門檻（null = 同 vad_threshold）。這個模型在句間停頓時機率仍偏高，門檻要高一點句子才不會拖長
@@ -52,6 +53,8 @@ translate:
   base_url: http://127.0.0.1:11434
   api_key_env: ""              # provider=openai 時，從這個環境變數讀金鑰
   temperature: 0.2
+  keep_alive: 30m              # 主要語言（日文）的翻譯模型用完後留在顯示記憶體多久
+  keep_alive_other: 5m         # 其他模型（日文直播偶爾夾英文才用的 Hy-MT2 等）只留這麼久，省約 2.3GB；之後再用到時那句慢約 1 秒（E130）
   raw_prompt: auto             # Hy-MT2 專用：auto = 1.8B 自動改用 raw 模式（Ollama 對它自動產生的對話範本是壞的，E66）
   context_sentences: 4         # 翻譯時附帶前幾句（6、8 句實測 chrF 反而較低，E65）
   partial_translate_s: 2       # 暫定譯文：一句講超過幾秒還沒講完，就先翻已聽到的部分（灰色），定稿後整句重翻蓋掉；0 = 關閉
@@ -75,10 +78,20 @@ refine:                        # 直播後精聽（run.bat refine 錄音.pcm）
   condition_on_previous_text: true   # 把前面辨識結果當上下文（離線才適合）
   hotwords: false              # 不要開：整段離線辨識時提示詞會引發幻聽迴圈（實測 CER 361%）
   initial_prompt: ""           # 不要給範例句：同樣會引發幻聽（實測 CER 52%）
-  vad_min_silence_ms: 500
+  vad_min_silence_ms: 500      # 精聽切段：停頓多久算一段結束
+  vad_threshold: 0.5           # 精聽切段：多像人聲才算說話（調低到 0.35／0.25 調校組變差，E117）
+  vad_speech_pad_ms: 400       # 精聽切段：每段前後多留多少聲音
+  seed: 1234                   # 固定隨機種子：聽不清楚時 Whisper 會抽樣重猜，固定後每次重開程式精聽結果相同（E115）；null = 不固定
   word_timestamps: false       # 字級時間會讓辨識變差（實測 4.5%→5.0%），預設關閉
   retry_stuck: true            # 沿用前文偶爾會卡住（每 30 秒只輸出「んんん」、或同一句一直重複，整段漏掉）：
   stuck_gap: 20                #   有內容的句子之間空了 stuck_gap 秒以上，就把那段改成不沿用前文重聽，字明顯變多才替換（E71）
+  collapse_repeats: true       # 同一句（6 字以上）連續出現 4 次以上只留第一句（Whisper 偶爾把一句吐十幾次，E114）
+  fill_from_live: true         # 用當場的即時字幕找精聽漏掉的段落（即時有字、精聽幾乎沒有），那一小段不沿用前文重聽補上（E116）
+  fill_min_agree: 0.3          #   重聽結果和即時字幕至少要這麼像（0～1）才補，避免把音樂、雜音補進去
+  fill_margin_s: 1.0           #   重聽時前後多帶幾秒聲音
+  fill_min_chars: 4            #   即時字幕一句少於幾個字（うん、へー）不算漏聽
+  fill_skip_shouts: true       #   不補叫聲（わー、ウォーウォー、イテテテテ）：人工字幕通常不寫，補了只會多字
+  translate_lookahead_s: 3     # 翻譯時把下一句（間隔幾秒內）一起給模型參考，看到後面才懂的句子翻得較好；翻譯量約多一倍，精聽不趕時間所以可以（chrF 三組各 +0.4～0.5，E118）；0 = 關閉
 
 server:
   host: 127.0.0.1
@@ -97,7 +110,8 @@ overlay:
   hide_from_capture: false     # 錄影、截圖、直播擷取畫面時不拍到字幕視窗（Windows 10 2004 以上）；系統匣「字幕視窗」可切換
   visibility: auto             # 字幕視窗什麼時候顯示：auto＝只在聽譯時（只看影片字幕翻譯時不擋畫面）、always＝一直、hidden＝隱藏；系統匣或擴充功能選單也能切換（會記住）
 
-screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊戲字幕）」）：讀遊戲對話框上的日文，不用聽聲音
+screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊戲字幕）」）：讀遊戲對話框上的日文或英文，不用聽聲音
+  language: ja                 # 遊戲的語言（系統匣「遊戲是日文／英文」可切換，選過就以系統匣為準）：ja＝日文／en＝英文／auto＝每一句兩種都試（較慢）。只會載入那個語言的讀字和翻譯模型：英文用 RapidOCR 讀（不用下載），日文才載入 manga-ocr
   interval: 0.25               # 每幾秒截一次框選的區域
   settle: 0.35                 # 畫面停住多久才讀字（遊戲的字一個字一個字打出來，還在變就等）
   max_wait: 1.5                # 背景一直在動（動畫）停不下來時，最多等幾秒就讀一次
@@ -105,7 +119,8 @@ screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊�
   min_conf: 0.6                # 讀字信心低於這個就不翻（多半是讀到圖案）
   split_ratio: 4.0             # 一行字太長時，切成「寬度不超過高度幾倍」的幾段再讀（太長會被擠壞讀錯）
   unload_asr: true             # 畫面翻譯時釋放語音辨識模型，省約 2.9GB 顯示記憶體（停止時重新載入，約 10 秒）
-  # 需要的套件：pip install -e .[screen]；第一次使用會從 Hugging Face 下載讀字模型 kha-white/manga-ocr-base（約 450MB）
+  ocr_threads: 4               # 讀字最多用幾個處理器執行緒（讀字在處理器上跑）。越少越不搶遊戲的處理器、但中文晚一點出現：4 個每次讀字約慢 0.5 秒；0＝不限制（最快，但讀字那一下會用滿處理器）
+  # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 kha-white/manga-ocr-base（約 450MB）
 
 update:
   check: true                  # 開啟時檢查有沒有新版（每天最多一次，只查 GitHub Releases、不送任何使用者資料；有新版只在系統匣通知，不會自動下載）

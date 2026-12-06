@@ -36,6 +36,21 @@ class RoutingTranslator(Translator):
         super().__init__(cfg, glossary)
         self.by_lang = by_lang
         self.default = default
+        self.set_main(str(cfg.get("warmup_lang", "ja")))
+
+    def _all(self) -> list[Translator]:
+        return list({id(t): t for t in [self.default, *self.by_lang.values()]}.values())
+
+    def set_main(self, lang: str) -> None:
+        """主要語言的模型用完留 translate.keep_alive（預設 30 分）；其他模型只留 translate.keep_alive_other（預設 5 分）。
+        日文直播偶爾夾一句英文就叫 Hy-MT2，以前它會白佔 2.3GB 半小時（E130）。"""
+        main = self.by_lang.get(lang, self.default)
+        long_ = str(self.cfg.get("keep_alive") or "30m")
+        short = str(self.cfg.get("keep_alive_other") or "5m")
+        for t in self._all():
+            if hasattr(t, "keep_alive"):
+                same = getattr(t, "model", None) == getattr(main, "model", None)
+                t.keep_alive = long_ if same else short
 
     def set_topic(self, title: str) -> None:
         super().set_topic(title)
@@ -92,8 +107,17 @@ class RoutingTranslator(Translator):
         # 只暖機預設語言的模型；另一個用到時才載入，避免兩個同時佔顯示記憶體
         self.by_lang.get(self.cfg.get("warmup_lang", "ja"), self.default).warmup()
 
+    def keep_only(self, lang: str) -> None:
+        """畫面翻譯換了語言：把用不到的模型移出顯示記憶體（例：玩英文遊戲時不留 Sakura 的 6GB）。
+        之後又需要時 Ollama 會自動重新載入（第一句慢幾秒）；沒載入的模型送「移出」不會被載入（12-03 實測）。"""
+        keep = self.by_lang.get(lang, self.default)
+        self.set_main(lang)
+        for t in self._all():
+            if t is not keep and getattr(t, "model", None) != getattr(keep, "model", None):
+                t.unload()
+
     def unload(self) -> None:
-        for t in {id(t): t for t in [self.default, *self.by_lang.values()]}.values():
+        for t in self._all():
             t.unload()
 
     def all_models(self) -> list[str]:

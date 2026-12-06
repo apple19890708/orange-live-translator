@@ -238,6 +238,8 @@ class OverlayWindow(QWidget):
         # 畫面翻譯（讀遊戲對話框的字）：app.py 設定 on_screen(區域或 None)；區域存在 QSettings
         self.on_screen: Callable[[tuple | None], None] | None = None
         self.screen_on = False
+        # 遊戲的語言（日文／英文）：app.py 設定 on_screen_lang(lang)；選擇存在 QSettings
+        self.on_screen_lang: Callable[[str], None] | None = None
         # 「這句怪怪的」：app.py 設定 on_flag(字幕)，記下來給調校用；回傳 False＝沒辦法記（沒存字幕紀錄）
         self.on_flag: Callable[[SubtitleEvent], bool] | None = None
         self.flagged: set[int] = set()
@@ -424,6 +426,24 @@ class OverlayWindow(QWidget):
         except ValueError:
             return None
         return r if len(r) == 4 and r[2] > 0 and r[3] > 0 else None
+
+    def screen_lang(self) -> str | None:
+        """系統匣選的遊戲語言 ja／en；沒選過回傳 None（用 config 的 screen.language）。"""
+        v = str(self.settings.value("screen_lang", "") or "")
+        return v if v in ("ja", "en") else None
+
+    def show_screen_lang(self, lang: str) -> None:
+        """只更新系統匣的勾選（啟動時 app.py 告訴目前用哪個語言）。"""
+        for code, a in self.screen_lang_actions.items():
+            a.blockSignals(True)
+            a.setChecked(code == lang)
+            a.blockSignals(False)
+
+    def _choose_screen_lang(self, lang: str) -> None:
+        self.settings.setValue("screen_lang", lang)
+        self.show_screen_lang(lang)
+        if self.on_screen_lang:
+            self.on_screen_lang(lang)
 
     def _toggle_screen(self, on: bool) -> None:
         if on == self.screen_on:
@@ -752,6 +772,17 @@ class OverlayWindow(QWidget):
         act_show_region.triggered.connect(self._flash_region)
         for a in (self.act_screen, act_region, act_show_region):
             scr_menu.addAction(a)
+        # 遊戲的語言：只跑那個語言的讀字和翻譯模型，另一個不載入（12-03 使用者：不要每次都全部跑）
+        scr_menu.addSeparator()
+        self.screen_lang_group = QActionGroup(self)
+        self.screen_lang_actions: dict[str, QAction] = {}
+        for code, label in (("ja", "遊戲是日文"), ("en", "遊戲是英文")):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(code == self.screen_lang())
+            a.triggered.connect(lambda _=False, c=code: self._choose_screen_lang(c))
+            self.screen_lang_group.addAction(a)
+            scr_menu.addAction(a)
+            self.screen_lang_actions[code] = a
         self.menu.addSeparator()
         for a in (act_flag, act_history, act_records, self.act_pause, self.act_through, self.act_source, act_clear):
             self.menu.addAction(a)

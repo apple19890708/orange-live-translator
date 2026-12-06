@@ -14,6 +14,7 @@ from typing import Callable
 import numpy as np
 
 KANA = re.compile(r"[ぁ-んァ-ヺ]")
+WORD = re.compile(r"[A-Za-z]{2}")
 KEEP = re.compile(r"[ぁ-んァ-ヺ一-鿿々A-Za-z0-9ａ-ｚＡ-Ｚ０-９]")
 
 Rect = tuple[int, int, int, int]   # (左, 上, 寬, 高)，實體像素、整個桌面的座標
@@ -160,11 +161,18 @@ def text_key(text: str) -> str:
     return "".join(KEEP.findall(text))
 
 
+def load_error_message(e: Exception) -> str:
+    """讀字模型載入失敗時給使用者看的話。安裝時沒選「畫面翻譯」最常見，要說清楚怎麼補裝。"""
+    if isinstance(e, ImportError):
+        return "畫面翻譯還沒安裝：請再執行一次「安裝.bat」，問到「畫面翻譯」時輸入 Y"
+    return f"畫面翻譯無法啟動：{e}"
+
+
 class TextTracker:
     """讀出來的字和上一句比：
     - 幾乎一樣（OCR 偶爾差一兩個字）→ 不重翻
     - 上一句是這一句的開頭（字還沒打完就先讀到了）→ 換成完整的這一句
-    - 沒有假名（多半是讀到圖案、數字，或自己的中文字幕）→ 不翻
+    - 日文沒有假名、英文沒有兩個連續字母（多半是讀到圖案、數字，或自己的中文字幕）→ 不翻
     """
 
     def __init__(self, same: float = 0.85, min_chars: int = 2, extend_s: float = 6.0):
@@ -172,10 +180,10 @@ class TextTracker:
         self.last = ""
         self.last_t = -1e9
 
-    def update(self, text: str, now: float) -> str | None:
+    def update(self, text: str, now: float, lang: str = "ja") -> str | None:
         """回傳 "new"（新的一句）、"extend"（上一句的完整版）或 None（不用翻）。"""
         key = text_key(text)
-        if len(key) < self.min_chars or not KANA.search(key):
+        if len(key) < self.min_chars or not (WORD if lang == "en" else KANA).search(key):
             return None
         if self.last and difflib.SequenceMatcher(None, key, self.last).ratio() >= self.same:
             return None
@@ -195,9 +203,9 @@ class TextTracker:
 # ---------- 主迴圈 ----------
 
 class ScreenReader:
-    """在背景執行緒定時截圖、讀字。on_text(text, kind) 在讀到新的一句時呼叫。"""
+    """在背景執行緒定時截圖、讀字。on_text(text, kind, lang) 在讀到新的一句時呼叫。"""
 
-    def __init__(self, rect: Rect, on_text: Callable[[str, str], None], cfg: dict | None = None,
+    def __init__(self, rect: Rect, on_text: Callable[[str, str, str], None], cfg: dict | None = None,
                  on_status: Callable[[str], None] = lambda s: None,
                  grab_fn: Callable[[Rect], np.ndarray] = grab, ocr_factory=None):
         cfg = cfg or {}
@@ -206,6 +214,9 @@ class ScreenReader:
         self.interval = float(cfg.get("interval", 0.25))
         self.min_conf = float(cfg.get("min_conf", 0.6))
         self.ratio = float(cfg.get("split_ratio", 4.0))
+        self.threads = int(cfg.get("ocr_threads", 4))
+        self.lang = str(cfg.get("language", "ja"))
+        self._want_lang: str | None = None   # 系統匣換了語言：在讀字的執行緒裡套用（不和正在讀的字搶）
         self.gate = ChangeGate(float(cfg.get("settle", 0.35)), float(cfg.get("max_wait", 1.5)),
                                float(cfg.get("typing_wait", 6.0)))
         self.tracker = TextTracker()
@@ -215,6 +226,9 @@ class ScreenReader:
         self.paused = threading.Event()   # 系統匣「暫停」
         self._thread: threading.Thread | None = None
         self.last_read_s = 0.0   # 最近一次讀字花的時間（顯示在狀態、量測用）
+
+    def set_lang(self, lang: str) -> None:
+        self._want_lang = lang
 
     def set_rect(self, rect: Rect) -> None:
         self.rect = rect
@@ -238,28 +252,38 @@ class ScreenReader:
     def load(self) -> None:
         if self.ocr is None:
             if self._ocr_factory is None:
+                from functools import partial
+
                 from .ocr import ScreenOcr
 
-                self._ocr_factory = ScreenOcr
+                self._ocr_factory = partial(ScreenOcr, threads=self.threads, lang=self.lang,
+                                            notify=self.on_status)
             self.ocr = self._ocr_factory()
 
     def step(self, now: float) -> None:
         """截一次圖；畫面停下來了就讀字。"""
+        lang, self._want_lang = self._want_lang, None
+        if lang and lang != self.lang:
+            self.lang = lang
+            if hasattr(self.ocr, "set_lang"):
+                self.ocr.set_lang(lang)
+            self.gate.reset()      # 畫面上現在這句用新的語言重讀一次
+            self.tracker.reset()
         img = self.grab_fn(self.rect)
         if not self.gate.feed(thumb(img), now):
             return
         t0 = time.monotonic()
-        text, conf, _ = self.ocr.read(img, self.ratio)
+        text, conf, _, lang = self.ocr.read(img, self.ratio)
         self.last_read_s = time.monotonic() - t0
         if not text or conf < self.min_conf:
             return
-        kind = self.tracker.update(text, now)
+        kind = self.tracker.update(text, now, lang)
         if kind:
-            self.on_text(text, kind)
+            self.on_text(text, kind, lang)
 
     def _run(self) -> None:
         try:
-            self.on_status("載入畫面文字辨識…（第一次會下載約 450MB）")
+            self.on_status("載入畫面文字辨識…")
             t0 = time.monotonic()
             self.load()
             print(f"[screen] 讀字模型載入 {time.monotonic() - t0:.1f}s")
@@ -268,7 +292,7 @@ class ScreenReader:
             import traceback
 
             traceback.print_exc()
-            self.on_status(f"畫面翻譯無法啟動：{e}")
+            self.on_status(load_error_message(e))
             return
         while not self._stop.is_set():
             t = time.monotonic()

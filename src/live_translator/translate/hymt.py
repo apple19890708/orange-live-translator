@@ -56,7 +56,7 @@ class HyMTTranslator(OllamaTranslator):
             "model": self.model,
             "messages": [{"role": "user", "content": user}],
             "stream": False,
-            "keep_alive": "30m",
+            "keep_alive": self.keep_alive,
             "options": {**self.default_options(), **options},
         }
         if self._raw():

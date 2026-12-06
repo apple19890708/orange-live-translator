@@ -215,6 +215,11 @@ def main() -> None:
     REPORTS.mkdir(parents=True, exist_ok=True)
     out = REPORTS / f"logs-analysis-{datetime.now():%Y%m%d-%H%M%S}.md"
     write_report(results, out)
+    # 不能無限變大（CLAUDE.md §4-9）：報告留 20 份、精聽快取留 30 份（錄音本身只留 3 場，快取多留一些給跨場次統計）
+    from live_translator.housekeeping import prune
+
+    prune(REPORTS, "logs-analysis-*.md", keep=20)
+    prune(CACHE, "*.refined.json", keep=30)
     done = set(json.loads(DONE.read_text(encoding="utf-8"))) if DONE.exists() else set()
     done |= {r["pcm"].name for r in results}
     DONE.write_text(json.dumps(sorted(done), ensure_ascii=False), encoding="utf-8")

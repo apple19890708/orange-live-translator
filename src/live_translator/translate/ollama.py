@@ -17,6 +17,8 @@ class OllamaTranslator(Translator):
         # 即時字幕不能等太久：模型卡住（一直生成不停）時 45 秒內放棄，改用備援模型
         self.client = httpx.Client(timeout=httpx.Timeout(45.0, connect=5.0))
         self._supports_think = True
+        # 用完後模型留在顯示記憶體多久（Ollama 的 keep_alive）；RoutingTranslator 會把「次要」模型改短
+        self.keep_alive = str(cfg.get("keep_alive") or "30m")
 
     def unload(self) -> None:
         """讓 Ollama 立刻把模型移出顯示記憶體（關閉程式時呼叫）。"""
@@ -42,7 +44,7 @@ class OllamaTranslator(Translator):
                 {"role": "user", "content": user},
             ],
             "stream": False,
-            "keep_alive": "30m",     # 模型常駐顯示記憶體
+            "keep_alive": self.keep_alive,     # 模型常駐顯示記憶體
             "options": {**self.default_options(), **options},
         }
         if self._supports_think:

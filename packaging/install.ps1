@@ -77,6 +77,28 @@ if ($Check) {
     Ok '套件安裝完成'
 }
 
+# ---------- 3b. 畫面翻譯（選裝） ----------
+Step '畫面翻譯（遊戲對話框的日文／英文，選裝）'
+function Test-ScreenDeps {
+    if (-not (Test-Path $VenvPy)) { return $false }
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & $VenvPy -c "import rapidocr_onnxruntime, transformers, torch" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false } finally { $ErrorActionPreference = $old }
+}
+if (Test-ScreenDeps) {
+    Ok '已安裝'
+} elseif ($Check) {
+    Warn '沒有安裝（安裝時會詢問；不裝也能用聽譯和影片字幕翻譯）'
+} elseif (AskYes '要安裝「畫面翻譯」嗎？可以翻遊戲對話框的字。需要多約 750MB 硬碟空間，第一次讀日文時再下載約 450MB 讀字模型') {
+    & $VenvPy -m pip install -e '.[screen]' --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) { Fail '安裝畫面翻譯套件失敗。請確認網路後再執行一次。' }
+    Ok '畫面翻譯套件安裝完成'
+} else {
+    Ok '略過（之後想用，再執行一次「安裝.bat」就會再問）'
+}
+
 # ---------- 4. Ollama ----------
 Step '檢查 Ollama（翻譯模型的執行程式）'
 function Find-Ollama {
@@ -169,5 +191,5 @@ if (-not $Check) {
 }
 Write-Host ''
 Write-Host '完成！雙擊桌面的「Orange Live Translate」開啟；再雙擊一次就關閉。' -ForegroundColor Green
-Write-Host '在 YouTube 等影片分頁按擴充功能的「開始」就會出現中文字幕。'
+Write-Host '在 YouTube 等影片分頁按擴充功能的「聽譯這個分頁」就會出現中文字幕。'
 if (-not $Check) { Read-Host '按 Enter 結束' }

@@ -32,6 +32,7 @@ def leaked_prompt(target: str, context: Sequence[tuple[str, str]] = ()) -> bool:
     t = target or ""
     if any(m in t for m in _LEAK_MARKERS):
         return True
+    # 同一句前文譯文重複出現也算兩次：只算不同的前文（12-03 E122）精聽翻譯調校組反而低 0.5，不採用
     copied = sum(1 for _s, ct in context if ct and len(ct) >= 4 and ct in t)
     return copied >= 2
 

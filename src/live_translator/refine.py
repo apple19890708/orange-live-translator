@@ -32,8 +32,8 @@ class Line:
     target: str = ""
 
 
-def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[Line]:
-    """離線辨識整段音訊，回傳依句號切好的句子。"""
+def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: list[Line] | None = None) -> list[Line]:
+    """離線辨識整段音訊，回傳依句號切好的句子。live＝同一場的即時字幕（refine.fill_from_live 用來補漏聽）。"""
     from .asr.streamer import WhisperEngine
 
     rcfg = dict(cfg.get("refine") or {})
@@ -45,13 +45,97 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None) -> list[
     lines = _transcribe(audio, engine, rcfg, lang, cond, progress)
     if cond and rcfg.get("retry_stuck", True):
         lines = _retry_stuck(audio, engine, rcfg, lang, lines)
+    if live and rcfg.get("fill_from_live", True):
+        lines = _fill_live_gaps(audio, engine, rcfg, lang, lines, live)
+    if rcfg.get("collapse_repeats", True):
+        lines = collapse_repeats(lines)
     return lines
+
+
+def _norm_len(text: str) -> int:
+    return len(_NORM.sub("", text))
+
+
+def live_gaps(lines: list[Line], live: list[Line], min_chars: int = 4, cover: float = 0.3,
+              pad: float = 0.5, join: float = 1.0) -> list[tuple[float, float]]:
+    """即時字幕有內容、精聽同一段幾乎沒有字的時段（相鄰的合併）。
+    精聽沿用前文時偶爾整句跳過（閒聊最明顯，E60），即時模式每句分開聽反而有聽到。"""
+    content = [ln for ln, f in zip(lines, _filler(lines)) if not f]
+    spans: list[list[float]] = []
+    for lv in live:
+        n = _norm_len(lv.source)
+        if n < min_chars:
+            continue
+        a, b = lv.start - pad, lv.end + pad
+        got = sum(_norm_len(r.source) for r in content if r.start < b and r.end > a)
+        if got >= cover * n:
+            continue
+        if spans and lv.start - spans[-1][1] < join:
+            spans[-1][1] = max(spans[-1][1], lv.end)
+        else:
+            spans.append([lv.start, lv.end])
+    return [(a, b) for a, b in spans]
+
+
+def _fill_live_gaps(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[Line],
+                    live: list[Line]) -> list[Line]:
+    """即時有、精聽沒有的時段：那一小段不沿用前文重聽；重聽結果要和即時字幕有幾分像（避免把音樂聽成話）才補進去。"""
+    from difflib import SequenceMatcher
+
+    total = audio.size / 16000
+    agree = float(rcfg.get("fill_min_agree", 0.3))
+    margin = float(rcfg.get("fill_margin_s", 1.0))
+    skip_shout = bool(rcfg.get("fill_skip_shouts", True))
+    added: list[Line] = []
+    for a, b in live_gaps(lines, live, int(rcfg.get("fill_min_chars", 4))):
+        a0, b0 = max(0.0, a - margin), min(total, b + margin)
+        new = _transcribe(audio[int(a0 * 16000):int(b0 * 16000)], engine, rcfg, lang, False, offset=a0)
+        new = [n for n, f in zip(new, _filler(new)) if not f and not (skip_shout and _shout(n.source))
+               and not any(r.start <= (n.start + n.end) / 2 <= r.end for r in lines)]
+        if not new:
+            continue
+        got = _NORM.sub("", "".join(n.source for n in new))
+        ref = _NORM.sub("", "".join(lv.source for lv in live if lv.start < b and lv.end > a))
+        if SequenceMatcher(None, got, ref).ratio() >= agree:
+            added.extend(new)
+    return sorted(lines + added, key=lambda ln: ln.start) if added else lines
+
+
+def _shout(text: str) -> bool:
+    """叫聲、狀聲詞（わー、ウォーウォー、イテテテテ）：字太少或幾乎同一個字重複。人工字幕通常不寫，補進去只會多字。"""
+    t = _NORM.sub("", text).replace("ー", "")
+    return len(t) < 3 or len(set(t)) / len(t) <= 0.5
+
+
+def collapse_repeats(lines: list[Line], min_run: int = 4, min_chars: int = 6) -> list[Line]:
+    """同一句（6 字以上）連續出現 4 次以上只留第一句：Whisper 偶爾把同一句吐十幾次
+    （實例：11-29 直播「寝て起きたら直ってるかな?」每秒一次、連續 14 次，即時字幕那段什麼都沒有）。
+    短句不動，避免把真的連喊的口號（「がんばれ！」）合掉；連續 3 次不動（同一場真的說了 3 次「大丈夫ですか?」）。"""
+    key = [re.sub(r"[\s、。！？!?…ー〜~]", "", ln.source) for ln in lines]
+    out: list[Line] = []
+    i = 0
+    while i < len(lines):
+        j = i
+        while j + 1 < len(lines) and key[j + 1] == key[i]:
+            j += 1
+        if j - i + 1 >= min_run and len(key[i]) >= min_chars:
+            out.append(lines[i])
+        else:
+            out.extend(lines[i:j + 1])
+        i = j + 1
+    return out
 
 
 def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, progress=None,
                 offset: float = 0.0) -> list[Line]:
     # 實測（tuning/experiments.md E50）：整段離線辨識時，提示詞與範例句都會引發幻聽迴圈（CER 51～361%），預設關閉
     hotwords = engine.hotwords.get(lang) if rcfg.get("hotwords", False) else None
+    seed = rcfg.get("seed", 1234)
+    if seed is not None:
+        # 聽不清楚時 Whisper 會改用溫度 0.2／0.4 抽樣重猜，沒固定種子的話同一段每次結果都不同（E114 發現），量測也不準
+        import ctranslate2
+
+        ctranslate2.set_random_seed(int(seed))
     segments, info = engine.model.transcribe(
         audio,
         language=lang,
@@ -61,7 +145,9 @@ def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, pr
         initial_prompt=rcfg.get("initial_prompt") or None,
         hotwords=hotwords or None,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": int(rcfg.get("vad_min_silence_ms", 500))},
+        vad_parameters={"min_silence_duration_ms": int(rcfg.get("vad_min_silence_ms", 500)),
+                        "threshold": float(rcfg.get("vad_threshold", 0.5)),
+                        "speech_pad_ms": int(rcfg.get("vad_speech_pad_ms", 400))},
         compression_ratio_threshold=2.4,
         log_prob_threshold=-1.0,
         no_speech_threshold=0.6,
@@ -74,7 +160,7 @@ def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, pr
     total = audio.size / 16000
     for s in segments:
         if progress:
-            progress(s.end, total)
+            progress(min(s.end, total), total)   # Whisper 的時間戳偶爾超過錄音長度，進度不要超過 100%
         words = list(s.words or [])
         if not words:
             text = clean_text(s.text)
@@ -153,13 +239,48 @@ def _retry_stuck(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[L
     return lines
 
 
-def translate_lines(lines: list[Line], translator, cfg) -> None:
+def translate_lines(lines: list[Line], translator, cfg, titles: list[tuple[float, str]] | None = None) -> None:
+    """titles：錄音旁 .meta.json 的（秒數, 分頁標題）。和即時模式一樣把當時的直播標題給翻譯當背景（E95）。"""
     from .translate.worker import TranslationWorker
 
     w = TranslationWorker(translator, lambda e: None, int(cfg.translate.get("context_sentences", 4)))
+    # 精聽不趕時間：可以把下一句原文一起給翻譯（「着くじゃん」這類要看後面才懂的句子）。
+    # 即時模式試過（E97）翻譯量多 7 成才不採用，精聽沒有這個顧慮
+    look = float((cfg.get("refine") or {}).get("translate_lookahead_s", 3) or 0)
+    topic = None
     for i, ln in enumerate(lines):
+        if titles:
+            from .overlay.records import title_at
+
+            t = title_at(titles, ln.start)
+            if t != topic:
+                translator.set_topic(t)
+                topic = t
+        ctx_before = list(w.context)
         res = w._translate([SubtitleEvent(i, "final", ln.source, start=ln.start, end=ln.end, lang="ja")])
         ln.target = res[0].target if res and res[0].state == "translated" else ""
+        if look and ln.target and i + 1 < len(lines) and lines[i + 1].start - ln.end <= look:
+            new = _translate_with_next(translator, ln.source, lines[i + 1].source, ctx_before)
+            if new:
+                ln.target = new
+                if w.context and w.context[-1][1] == res[0].target:
+                    w.context[-1] = (w.context[-1][0], new)
+
+
+def _translate_with_next(translator, src: str, nxt: str, context) -> str:
+    """把這句和下一句一起翻，取第一行；譯文有問題（殘留假名、吐出提示詞…）就回傳空字串（沿用原本的）。"""
+    from .translate.fillers import strip_ja_fillers
+    from .translate.quality import problems
+
+    mt, nmt = strip_ja_fillers(src), strip_ja_fillers(nxt)
+    if not mt or not nmt:
+        return ""
+    try:
+        new = translator.translate_batch([mt, nmt], context, "ja")[0]
+    except Exception:
+        return ""
+    keep = [v for g, v in (getattr(translator, "glossary", None) or {}).items() if g and v and g in mt]
+    return "" if not new or problems(new, mt, context, keep) else new
 
 
 def write_srt(lines: list[Line], path: Path) -> None:
@@ -275,7 +396,9 @@ def run_refine(src: str, config_path: str | None = None, translate: bool = True)
     def progress(done, total):
         print(f"\r[refine] 辨識 {done / total * 100:5.1f}%", end="", flush=True)
 
-    lines = transcribe_file(audio, cfg, engine, progress)
+    live_srt = path.with_suffix(".srt")
+    live = read_live_srt(live_srt) if live_srt.exists() else None
+    lines = transcribe_file(audio, cfg, engine, progress, live)
     print()
     for ln in lines:
         ln.source = apply_corrections(ln.source, corrections)
@@ -285,12 +408,12 @@ def run_refine(src: str, config_path: str | None = None, translate: bool = True)
 
         translator = build_translator(cfg.translate, glossary)
         print(f"[refine] 翻譯 {len(lines)} 句…")
-        translate_lines(lines, translator, cfg)
+        from .overlay.records import read_titles
+
+        translate_lines(lines, translator, cfg, read_titles(path.with_suffix(".meta.json")))
         translator.unload()
     out_srt = path.with_suffix(".refined.srt")
     write_srt(lines, out_srt)
-    live_srt = path.with_suffix(".srt")
-    live = read_live_srt(live_srt) if live_srt.exists() else None
     report = path.with_suffix(".refined.md")
     write_report(report, path, lines, live, time.perf_counter() - t0)
     print(f"[refine] 完成 {(time.perf_counter() - t0) / 60:.1f} 分鐘 → {out_srt}、{report}")
