@@ -38,12 +38,14 @@ def leaked_prompt(target: str, context: Sequence[tuple[str, str]] = ()) -> bool:
 
 
 def too_long(target: str, source: str) -> bool:
-    """英文原文：中文譯文的字數通常是英文字母數的 3～5 成；超過 1 倍（且至少 20 字）多半是把前文也翻進來了。"""
+    """英文原文：中文譯文的字數通常是英文字母數的 3～5 成；超過 1 倍（且至少 20 字）多半是把前文也翻進來了。
+    日文原文：譯文 ≥ 40 字且超過原文 2.5 倍，是編造或重複（E128）。"""
     src = source or ""
+    t = re.sub(r"\s", "", target or "")
     letters = len(_LATIN_ANY.findall(src))
     if letters < 0.6 * max(1, len(re.sub(r"\s", "", src))):
-        return False          # 不是英文為主的句子（日文的長度比例不同）
-    t = re.sub(r"\s", "", target or "")
+        # 日文為主：中文譯文通常比原文短；超過 2.5 倍（且至少 40 字）是編造或重複（12-05 E128，I26）
+        return len(t) >= 40 and len(t) > 2.5 * len(re.sub(r"\s", "", src))
     return len(t) >= 20 and len(t) > 1.0 * letters
 
 

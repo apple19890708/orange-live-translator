@@ -124,7 +124,7 @@ screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊�
 
 update:
   check: true                  # 開啟時檢查有沒有新版（每天最多一次，只查 GitHub Releases、不送任何使用者資料；有新版只在系統匣通知，不會自動下載）
-  repo: ""                     # 發佈新版的 GitHub 專案（帳號/專案名稱）；空白＝不檢查
+  repo: apple19890708/orange-live-translator  # 發佈新版的 GitHub 專案（帳號/專案名稱）；空白＝不檢查。要在這個專案建立 Release（標籤 v版本號）才會通知
 
 log:
   save_srt: true               # 即時字幕存成 logs/*.srt

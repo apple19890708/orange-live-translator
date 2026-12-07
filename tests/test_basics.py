@@ -1391,6 +1391,9 @@ def test_version_and_update_check(tmp_path, monkeypatch):
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     assert live_translator.__version__ == version
     assert json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"] == version
+    import yaml
+    default_repo = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))["update"]["repo"]
+    assert "/" in default_repo   # 發給朋友的安裝包要填好專案，才收得到新版通知（12-07）
 
     assert parse_version("v0.3.10") == (0, 3, 10) and parse_version("0.3.0-beta") == (0, 3, 0)
     assert is_newer("v0.4.0", "0.3.9") and is_newer("0.3.10", "0.3.9")
@@ -2180,3 +2183,20 @@ def test_refine_translate_uses_stream_titles():
     titles = [(0.0, "(4) 【歌枠】うたう #ウタノライブ - YouTube"), (100.0, "雑談 - YouTube")]
     translate_lines(lines, Tr(None), Config({"translate": {}, "refine": {"translate_lookahead_s": 0}}), titles)
     assert seen == ["【歌枠】うたう", "【歌枠】うたう", "雑談"]
+
+def test_tw_fixes_e127():
+    from live_translator.translate.postprocess import fix_tw_terms
+    assert fix_tw_terms("這玩意兒還真能切換攝像頭啊") == "這東西還真能切換鏡頭啊"
+    assert fix_tw_terms("請她幫忙製作略縮圖") == "請她幫忙製作縮圖"
+    assert fix_tw_terms("公交車一小時一班") == "公車一小時一班"
+    assert fix_tw_terms("揮著熒光棒，花了三千日元") == "揮著螢光棒，花了三千日圓"
+    assert fix_tw_terms("運營有在看嗎？記得點贊，我買了酸奶") == "營運有在看嗎？記得按讚，我買了優格"
+    # 「節日元素」「假日元氣」不是貨幣
+    assert fix_tw_terms("很有節日元素，假日元氣滿滿") == "很有節日元素，假日元氣滿滿"
+
+
+def test_too_long_ja_e128():
+    from live_translator.translate.quality import too_long
+    src = "のぼこさんのマネージャーさん、もっと緩和させてください、仕事の量を。"
+    assert not too_long("のぼこ先生的經紀人，請再稍微減輕一下工作量吧。", src)
+    assert too_long("羅博子小姐，這個畫面真糟糕！充電只有76%！太厲害了！前所未有的具有機器人特性！這應該就是吧？對了！這不是谷歌日曆嗎？羅博子小姐，你的安排太多了！今天一天就有兩件事，時間都安排得亂七八糟！", src)
