@@ -134,3 +134,33 @@
   audio: audio/c16_doiukoto.pcm
   asr_not_contains: [Do it, Thank you, There we go]   # 笑聲「へへへ」被判成英文聽成 Thank you（lang_switch_min_s 關閉時 5 次，E119）
   tgt_not_contains: [做吧]
+
+- id: C17
+  title: 歌名「シドニア」聽成「ちどにや」，譯成「千鬥」（12-06 使用者標記「這句怪怪的」；剪輯 7FDQxrerLho 人工字幕「至於《シドニア》的話」）
+  issue: I27
+  audio: audio/c17_sidonia.pcm
+  asr_contains: [シドニア]
+  asr_not_contains: [ちどにや]
+  tgt_not_contains: [千鬥]
+
+- id: C18
+  title: 「1000円のオリパ」（原創卡包）聽成「オリッパー」，譯成「奧利帕」（12-06 使用者標記）
+  issue: I27
+  audio: audio/c18_oripa.pcm
+  asr_contains: [オリパ]
+  asr_not_contains: [オリッパ]
+  tgt_not_contains: [奧利帕]
+
+- id: C19
+  title: 「カニバると良くない」（護身符的神明互相衝突不好）聽成「カニバルト」，譯成「Cannibalism」（12-06 使用者標記）
+  issue: I27
+  audio: audio/c19_kaniba.pcm
+  asr_not_contains: [カニバルト]
+  tgt_not_contains: [Cannibal, 食人, 卡尼巴]
+
+- id: C20
+  title: 「本日も人骨パチパチありがとうございます」譯成「謝謝你們燒了人骨」；パチパチ 是拍手（12-06 使用者標記；「人骨」幾種設定都聽成一樣，不當聽錯）
+  issue: I27
+  audio: audio/c20_jinkotsu.pcm
+  tgt_contains: [拍手|鼓掌]
+  tgt_not_contains: [燒, 噼啪]

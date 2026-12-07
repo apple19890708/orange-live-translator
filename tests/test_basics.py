@@ -255,6 +255,54 @@ def test_streaming_loop_emits_finals():
     assert len(finals) == 2 and finals[0].start < finals[1].start
 
 
+def test_streaming_rescue_when_vad_silent():
+    """偵測器沒反應的補救（asr.rescue_s，E134）：VAD 一直給 0 但聲音很大 → 仍然交給 Whisper 出字幕；關閉時不出。"""
+    import queue
+    import time
+
+    import numpy as np
+
+    from live_translator.asr.streamer import StreamingRecognizer
+
+    class FakeEngine:
+        current_lang = "ja"
+
+        def detect(self, audio):
+            return "ja"
+
+        def transcribe(self, audio, final, prompt=None, lang=None):
+            return "南極にあるアイスキューブだ!"
+
+    class DeafVad:
+        threshold = 0.5
+
+        def feed(self, chunk):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    sr = 16000
+    loud = (np.random.default_rng(2).normal(0, 0.2, sr // 10)).astype(np.float32)
+    quiet = np.zeros(sr // 10, np.float32)
+    for cfg, want in (({"rescue_s": 2.0}, 1), ({}, 0)):
+        q: "queue.Queue[np.ndarray]" = queue.Queue()
+        events = []
+        r = StreamingRecognizer(cfg, q, events.append, FakeEngine())
+        r.vad = DeafVad()
+        for block in [loud] * 40 + [quiet] * 20:
+            q.put(block)
+        r.start()
+        deadline = time.time() + (10 if want else 2)
+        while time.time() < deadline and sum(e.state == "final" for e in events) < max(want, 1):
+            time.sleep(0.05)
+        r.stop()
+        finals = [e for e in events if e.state == "final"]
+        assert len(finals) == want
+        if want:
+            assert abs(finals[0].start) < 1e-6 and finals[0].end >= 3.5   # 從大聲的開頭收到變小聲為止，不是 2 秒一段
+
+
 def test_corrections_applied_longest_first(tmp_path):
     from live_translator.config import apply_corrections, load_corrections
 
@@ -2193,6 +2241,7 @@ def test_tw_fixes_e127():
     assert fix_tw_terms("運營有在看嗎？記得點贊，我買了酸奶") == "營運有在看嗎？記得按讚，我買了優格"
     # 「節日元素」「假日元氣」不是貨幣
     assert fix_tw_terms("很有節日元素，假日元氣滿滿") == "很有節日元素，假日元氣滿滿"
+    assert fix_tw_terms("畢竟互相沖突可不是好事") == "畢竟互相衝突可不是好事"   # E132
 
 
 def test_too_long_ja_e128():
@@ -2200,3 +2249,56 @@ def test_too_long_ja_e128():
     src = "のぼこさんのマネージャーさん、もっと緩和させてください、仕事の量を。"
     assert not too_long("のぼこ先生的經紀人，請再稍微減輕一下工作量吧。", src)
     assert too_long("羅博子小姐，這個畫面真糟糕！充電只有76%！太厲害了！前所未有的具有機器人特性！這應該就是吧？對了！這不是谷歌日曆嗎？羅博子小姐，你的安排太多了！今天一天就有兩件事，時間都安排得亂七八糟！", src)
+
+
+def test_make_cc_ref_json3_lines(tmp_path):
+    """新人組基準：YouTube CC（json3）轉成答案行，去掉剪輯者註解、片頭片尾的標題行（12-07）。"""
+    import sys
+    from live_translator.config import ROOT
+    sys.path.insert(0, str(ROOT / "tuning" / "tools"))
+    sys.path.insert(0, str(ROOT / "tuning" / "ocr_ref"))
+    from make_cc_ref import json3_lines, pick
+
+    ev = lambda t0, dur, text: {"tStartMs": t0, "dDurationMs": dur, "segs": [{"utf8": text}]}
+    data = {"events": [ev(0, 20000, "宙科そぴあ"), ev(1000, 3000, "​今日は物理演算ゲーム（※補足）​"),
+                       {"tStartMs": 4000, "dDurationMs": 10}, ev(4000, 2000, "※ここは解説"), ev(6000, 2000, "やっていきます【笑】"),
+                       ev(8000, 30000, "チャンネル登録よろしく")]}
+    f = tmp_path / "x.ja.json3"
+    f.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
+    lines = json3_lines(f)
+    assert [l["text"].replace("​", "") for l in lines] == ["今日は物理演算ゲーム", "やっていきます"]
+    assert lines[0]["start"] == 1.0 and lines[0]["end"] == 4.0
+    # 有位置資訊時只收台詞位置（出現最多次的位置），別的位置是註解、名牌
+    pe = lambda t0, text, pos: {"tStartMs": t0, "dDurationMs": 1000, "wpWinPosId": pos, "segs": [{"utf8": text}]}
+    data2 = {"events": [pe(0, "台詞一", 2), pe(1000, "ポンコツ ポイント1", 6), pe(1000, "台詞二", 2), pe(2000, "鈴鳴つづり", 4), pe(3000, "台詞三", 2)]}
+    f2 = tmp_path / "y.ja.json3"
+    f2.write_text(__import__("json").dumps(data2, ensure_ascii=False), encoding="utf-8")
+    assert [l["text"] for l in json3_lines(f2)] == ["台詞一", "台詞二", "台詞三"]
+    names = [tmp_path / n for n in ["a.zh-Hans-x.json3", "a.zh-Hant-ZY7.json3", "a.ja-8yz.json3"]]
+    assert pick(names, "ja").name == "a.ja-8yz.json3" and pick(names, "zh-Hant").name == "a.zh-Hant-ZY7.json3"
+
+def test_make_en_ref_split_lines():
+    """英文新人組：中英雙語燒錄字幕，上面中文、下面英文（英文常被切成好幾個框），遊戲選單不算（12-07）。"""
+    import sys
+    from live_translator.config import ROOT
+    sys.path.insert(0, str(ROOT / "tuning" / "ocr_ref"))
+    from make_en_ref import medoid, split_lines
+
+    box = lambda x0, y0, x1, y1: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    res = [(box(330, 10, 950, 110), "因為我懶得走去廚房", 0.92), (box(250, 106, 400, 141), "because", 1.0),
+           (box(383, 103, 1033, 144), "I was too lazy", 0.96), (box(20, 50, 120, 80), "PAUSE", 0.99)]
+    zh, en, rows = split_lines(res, 1280)
+    assert zh == "因為我懶得走去廚房" and en == "because I was too lazy" and rows == (10, 110, 103, 144)
+    assert split_lines([(box(20, 50, 300, 80), "RESUME GAME", 0.99)], 1280) == ("", "", None)
+    assert medoid(["so what was I", "so what wasI", "so what was I", "s0 wh"]) == "so what was I"
+
+
+def test_eval_asr_en_norm():
+    """英文組評分只比小寫字母和數字（OCR 會吃掉空格）。"""
+    import sys
+    from live_translator.config import ROOT
+    sys.path.insert(0, str(ROOT / "tuning"))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from eval_asr_multi import en_norm
+
+    assert en_norm("andIneededto confirm, it's 20!") == en_norm("And I needed to confirm it's 20")

@@ -40,6 +40,8 @@ asr:
   min_speech_ms: 300           # 太短的聲音忽略
   loud_rms: 0.05               # 大聲說話時不算停頓（激動喊叫時 VAD 常判斷錯，I16）：音量門檻；0 = 關閉。連續偵測下漏聽＋聽錯 對照組 8.6%→7.2%（E72，11-26 使用者決定採用）
   loud_min_prob: 0.05          # 配合 loud_rms：VAD 機率至少要這麼多（純音樂通常接近 0）
+  rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（量測中，E134）
+  rescue_rms: 0.05             # 配合 rescue_s：多大聲才算（和 loud_rms 同單位）
   retry_sparse: false          # 定稿太稀疏（前文提示讓 Whisper 跳過句子開頭，I16）就不給前文重聽
   sparse_min_s: 5.0            # retry_sparse：句子至少幾秒才檢查
   sparse_chars_per_s: 3.0      # retry_sparse：每秒少於幾個字算太稀疏

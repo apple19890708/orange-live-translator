@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -30,7 +31,12 @@ from live_translator.config import apply_corrections, glossary_hotwords, load_co
 from live_translator.refine import transcribe_file  # noqa: E402
 
 
-def items(ocr: bool = False):
+def en_norm(t: str) -> str:
+    """英文組只比小寫字母和數字（OCR 答案偶爾把空格吃掉：andIneededtoconfirm）。"""
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def items(ocr: bool = False, newtalent: bool = False, newtalent_en: bool = False):
     yield "公告A", HERE / "benchmark" / "utano_announce.pcm", [
         {"start": 0, "end": 1e9, "text": (HERE / "benchmark" / "utano_announce_ref.txt").read_text(encoding="utf-8")}]
     for p in sorted((HERE / "benchmark" / "mae").glob("*.ja.json")):
@@ -44,6 +50,14 @@ def items(ocr: bool = False):
         for p in sorted((HERE / "benchmark" / "ocr").glob("*.ja.json")):
             vid = p.name.split(".")[0]
             yield "OCR:" + vid, p.with_name(f"{vid}.pcm"), json.loads(p.read_text(encoding="utf-8"))
+    if newtalent:   # 新人組：2024～2026 出道的成員，剪輯頻道的人工日文 CC（tools/make_cc_ref.py，12-07）
+        for p in sorted((HERE / "benchmark" / "newtalent").glob("*.ja.json")):
+            vid = p.name.split(".")[0]
+            yield "新人:" + vid, p.with_name(f"{vid}.pcm"), json.loads(p.read_text(encoding="utf-8"))
+    if newtalent_en:   # 英文新人組：中英雙語剪輯的英文行 OCR（ocr_ref/make_en_ref.py，12-07）
+        for p in sorted((HERE / "benchmark" / "newtalent_en").glob("*.en.json")):
+            vid = p.name.split(".")[0]
+            yield "英新:" + vid, p.with_name(f"{vid}.pcm"), json.loads(p.read_text(encoding="utf-8"))
 
 
 def chunk_ops(lines, chunks):
@@ -70,6 +84,9 @@ def main() -> None:
     ap.add_argument("--only", choices=["live", "refine"])
     ap.add_argument("--ocr", action="store_true", help="另外評 OCR 答案組（benchmark/ocr）")
     ap.add_argument("--ocr-only", action="store_true", help="只評 OCR 答案組")
+    ap.add_argument("--newtalent", action="store_true", help="另外評新人組（benchmark/newtalent）")
+    ap.add_argument("--newtalent-only", action="store_true", help="只評新人組")
+    ap.add_argument("--newtalent-en", action="store_true", help="只評英文新人組（benchmark/newtalent_en，只比英文字母）")
     args = ap.parse_args()
     cfg = load_config()
     for kv in args.set:
@@ -83,9 +100,15 @@ def main() -> None:
     thw = title_hw_for(cfg)
     modes = [args.only] if args.only else ["live", "refine"]
     res = {m: [] for m in modes}
-    for name, audio_path, chunks in items(args.ocr or args.ocr_only):
+    for name, audio_path, chunks in items(args.ocr or args.ocr_only, args.newtalent or args.newtalent_only, args.newtalent_en):
         if args.ocr_only and not name.startswith("OCR:"):
             continue
+        if args.newtalent_only and not name.startswith("新人:"):
+            continue
+        if args.newtalent_en != name.startswith("英新:"):
+            continue
+        if name.startswith("英新:"):
+            chunks = [{**c, "text": en_norm(c["text"])} for c in chunks]
         audio = load_audio(str(audio_path))
         if thw is not None:
             added = thw.apply(engine, bench_title(audio_path))
@@ -100,6 +123,9 @@ def main() -> None:
                 lines = transcribe_file(audio, cfg, engine)
                 for l in lines:
                     l.source = apply_corrections(l.source, corrections)
+            if name.startswith("英新:"):
+                for l in lines:
+                    l.source = en_norm(l.source)
             c = cer(in_chunks(lines, chunks), ref)
             s, d, i, nn = chunk_ops(lines, chunks)
             miss = (s + d) / max(1, nn)
@@ -120,6 +146,13 @@ def main() -> None:
             # 調校組的答案是剪輯者字幕、會跳過一些話：主要看「漏聽＋聽錯」（不算答案沒收的字）
             mh = f"　對照組 {sum(miss_h) / len(miss_h) * 100:.1f}%" if miss_h else ""
             print(f"[{tag}] {m}：漏聽＋聽錯 調校組 {sum(miss_t) / len(miss_t) * 100:.1f}%{mh}")
+        for grp, label in (("新人", "新人組"), ("英新", "英文新人組")):
+            ops_g = [ops for _, _, g, _, ops in res[m] if g == grp]
+            if ops_g:
+                miss_g = [x for _, _, g, x, _ in res[m] if g == grp]
+                s, d, i, n = (sum(o[k] for o in ops_g) for k in range(4))
+                print(f"[{tag}] {m}：{label} {len(ops_g)} 部 漏聽＋聽錯 各部平均 {sum(miss_g) / len(miss_g) * 100:.1f}%"
+                      f"　字數加權 {(s + d) / max(1, n) * 100:.1f}%（錯 {s}、漏 {d}、多 {i}、答案 {n} 字）")
         ocr = [ops for _, _, g, _, ops in res[m] if g == "OCR"]
         if ocr:
             miss_o = [x for _, _, g, x, _ in res[m] if g == "OCR"]

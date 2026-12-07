@@ -288,6 +288,13 @@ class StreamingRecognizer:
         # 已經在收一句時，音量 ≥ loud_rms 且 VAD 機率 ≥ loud_min_prob，就當作還在說話。0 = 關閉
         self.loud_rms = float(cfg.get("loud_rms", 0) or 0)
         self.loud_min_prob = float(cfg.get("loud_min_prob", 0.05))
+        # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 Silero VAD 整段給接近 0 的機率（宙科そぴあ 36 秒、
+        # 音乃瀬奏 14 秒整段沒聽到，Whisper 單獨聽卻全都聽得懂）。不在說話狀態下，音量 ≥ rescue_rms 連續
+        # rescue_s 秒就當作開始說話，這句收到「變小聲」為止；只有音樂時 Whisper 的沒人說話／幻聽過濾會丟掉。0 = 關閉
+        self.rescue_s = float(cfg.get("rescue_s", 0) or 0)
+        self.rescue_rms = float(cfg.get("rescue_rms", 0.05))
+        self._rescued = False
+        self.rescue_count = 0
         # 定稿太稀疏就不給前文重聽：前文提示偶爾讓 Whisper 跳過句子開頭，只寫出最後一小段（I16）
         self.retry_sparse = bool(cfg.get("retry_sparse", False))
         self.sparse_min_s = float(cfg.get("sparse_min_s", 5.0))
@@ -389,6 +396,9 @@ class StreamingRecognizer:
         soft_checked = False    # 這次短暫換氣是否已判斷過
         next_sentence_check = self.soft_max  # 句子長到幾秒時，檢查一次有沒有「。」可以切
         holding = False
+        rescue_buf: list[np.ndarray] = []
+        rescue_len = 0
+        rescue_gap = 0.0
 
         def finalize(split: bool = False, cut_at: int | None = None):
             """split=True：句子太長被迫切開時，切在後半段最安靜的地方，剩下的留給下一句。
@@ -462,6 +472,7 @@ class StreamingRecognizer:
                 silence, speech = 0.0, rest.size / SAMPLE_RATE
                 return
             buf, buf_len, in_speech, silence, speech = [], 0, False, 0.0, 0.0
+            self._rescued = False
             self.vad.reset()
 
         while not self._stop.is_set():
@@ -513,12 +524,37 @@ class StreamingRecognizer:
                     speech = dur
                     silence = 0.0
                     last_partial = time.monotonic()
+                    rescue_buf, rescue_len, rescue_gap = [], 0, 0.0
+                elif self.rescue_s > 0:
+                    if float(np.sqrt(np.mean(chunk * chunk))) >= self.rescue_rms:
+                        rescue_gap = 0.0
+                    else:
+                        rescue_gap += dur
+                    if rescue_gap > 0.3:   # 中間安靜超過 0.3 秒就重新計
+                        rescue_buf, rescue_len = [], 0
+                    else:
+                        rescue_buf.append(chunk)
+                        rescue_len += chunk.size
+                    if rescue_len / SAMPLE_RATE >= self.rescue_s:
+                        in_speech = True
+                        self._rescued = True
+                        self.rescue_count += 1
+                        buf, buf_len = rescue_buf, rescue_len
+                        rescue_buf, rescue_len, rescue_gap = [], 0, 0.0
+                        preroll.clear()
+                        preroll_len = 0
+                        utt_start = self.stream_time - buf_len / SAMPLE_RATE
+                        speech = buf_len / SAMPLE_RATE
+                        silence = 0.0
+                        last_partial = time.monotonic()
                 continue
 
             buf.append(chunk)
             buf_len += chunk.size
             loud = (self.loud_rms > 0 and p >= self.loud_min_prob
                     and float(np.sqrt(np.mean(chunk * chunk))) >= self.loud_rms)
+            if self._rescued and float(np.sqrt(np.mean(chunk * chunk))) >= self.rescue_rms:
+                loud = True   # 補救開始的句子：偵測器一直給 0，改看音量
             # 「還在說話」：連續偵測另外有門檻與取法（vad_end_threshold、vad_keep），其他偵測器就用同一個機率
             keep = getattr(self.vad, "keep", p)
             if keep >= getattr(self.vad, "end_threshold", self.vad.threshold) or loud:

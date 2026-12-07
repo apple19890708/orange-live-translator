@@ -34,6 +34,8 @@ HELDOUT = HERE / "benchmark" / "heldout"   # 對照組：沒調校過的主播�
 ZH_OCR = HERE / "benchmark" / "zh_ocr"     # 中文剪輯燒錄字幕 OCR（錯字多，只做相對比較；ocr_ref/make_zh_ref.py）
 # 中文剪輯的訓練資料（微調已停，11-29 起當「名字多的檢查組」；和 zh_ocr 分開報告，不能合併）
 TRAIN_ZH = HERE / "train_data" / "zh"
+NEWTALENT_EN = HERE / "benchmark" / "newtalent_en"   # 英文新人組：中英雙語剪輯燒錄字幕 OCR 的中文行（ocr_ref/make_en_ref.py；12-07）
+NEWTALENT = HERE / "benchmark" / "newtalent"   # 新人組：ホロライブ速報的人工 CC（日文＋繁中；繁中疑似由日文機器翻譯，只做相對比較；12-07）
 _TP = HERE / "benchmark" / "stream_titles.json"
 TITLES = json.loads(_TP.read_text(encoding="utf-8")) if _TP.exists() else {}
 _DROP = re.compile(r"[\s，。！？、…～~「」『』《》（）()!?,.\-—:：;；\"'“”‘’]")
@@ -100,8 +102,8 @@ def set_value(cfg: dict, dotted: str, value: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ids", nargs="*")
-    ap.add_argument("--group", choices=["all", "mae", "heldout", "zh_ocr", "train_zh"], default="all",
-                    help="mae＝調校組（鈐 Mae 4 部）、heldout＝對照組（沒調校過的主播）、zh_ocr＝中文剪輯 OCR 組、train_zh＝中文剪輯訓練資料（成員名字多）；all 不含後兩組")
+    ap.add_argument("--group", choices=["all", "mae", "heldout", "zh_ocr", "train_zh", "newtalent", "newtalent_en"], default="all",
+                    help="mae＝調校組（鈐 Mae 4 部）、heldout＝對照組（沒調校過的主播）、zh_ocr＝中文剪輯 OCR 組、train_zh＝中文剪輯訓練資料（成員名字多）、newtalent＝新人組（2024～2026 出道的成員，人工 CC）、newtalent_en＝英文新人組（中英雙語剪輯 OCR）；all 不含後四組")
     ap.add_argument("--set", action="append", default=[], help="例：translate.models.ja=qwen3:8b")
     ap.add_argument("--note", default="")
     ap.add_argument("--zh-ocr", action="store_true", help="另外加跑中文剪輯 OCR 組（zh_ocr）")
@@ -127,6 +129,10 @@ def main() -> None:
         items += sorted(ZH_OCR.glob("*.ref.json"))
     if args.group == "train_zh":
         items += sorted(TRAIN_ZH.glob("*.ref.json"))
+    if args.group == "newtalent":
+        items += sorted(NEWTALENT.glob("*.ref.json"))
+    if args.group == "newtalent_en":
+        items += sorted(NEWTALENT_EN.glob("*.ref.json"))
     if args.ids:
         items = [p for p in items if p.name.split(".")[0] in args.ids]
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
@@ -161,11 +167,14 @@ def main() -> None:
     def mean(g):
         xs = [s for _, s, _, _, grp in rows if grp == g]
         return sum(xs) / len(xs) if xs else None
-    avg, held, zh, tz = mean("mae"), mean("heldout"), mean("zh_ocr"), mean("zh")
+    avg, held, zh, tz, nt = mean("mae"), mean("heldout"), mean("zh_ocr"), mean("zh"), mean("newtalent")
+    nte = mean("newtalent_en")
     summary = "　".join(x for x in [f"調校組（mae）{avg:.1f}" if avg is not None else "",
                                     f"對照組（heldout）{held:.1f}" if held is not None else "",
                                     f"中文OCR組（zh_ocr）{zh:.1f}" if zh is not None else "",
-                                    f"訓練資料組（train_zh）{tz:.1f}" if tz is not None else ""] if x)
+                                    f"訓練資料組（train_zh）{tz:.1f}" if tz is not None else "",
+                                    f"新人組（newtalent）{nt:.1f}" if nt is not None else "",
+                                    f"英文新人組（newtalent_en）{nte:.1f}" if nte is not None else ""] if x)
     lines += ["", f"**平均 chrF：{summary}**", "", "| 影片 | 組別 | chrF | 人工字幕句數 | 我們的句數 |", "|---|---|---|---|---|"]
     lines += [f"| {v} | {g} | {s:.1f} | {n} | {m} |" for v, s, n, m, g in rows]
     out = HERE / "reports" / f"translation-{stamp}.md"
