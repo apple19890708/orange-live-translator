@@ -2302,3 +2302,18 @@ def test_eval_asr_en_norm():
     from eval_asr_multi import en_norm
 
     assert en_norm("andIneededto confirm, it's 20!") == en_norm("And I needed to confirm it's 20")
+
+
+def test_install_script_installs_silero_vad():
+    """預設 asr.vad_mode: stateful 要 silero-vad 套件；它不在 pyproject 的 dependencies（要 --no-deps），
+    安裝程式必須另外裝，否則朋友裝好後一開就「啟動失敗」（0.4.1，12-07）。"""
+    from pathlib import Path
+
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    cfg = yaml.safe_load((root / "config.example.yaml").read_text(encoding="utf-8"))
+    if cfg["asr"].get("vad_mode") != "stateful":
+        return
+    ps = (root / "packaging" / "install.ps1").read_text(encoding="utf-8-sig")
+    line = next((x for x in ps.splitlines() if "pip install" in x and "silero-vad" in x), "")
+    assert line and "--no-deps" in line

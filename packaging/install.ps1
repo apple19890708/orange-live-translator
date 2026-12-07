@@ -74,6 +74,10 @@ if ($Check) {
     & $VenvPy -m pip install --upgrade pip --disable-pip-version-check -q
     & $VenvPy -m pip install -e . --disable-pip-version-check
     if ($LASTEXITCODE -ne 0) { Fail '安裝套件失敗。請確認網路後再執行一次。' }
+    # 語音偵測（asr.vad_mode: stateful）要用 silero-vad 套件附的模型；--no-deps 才不會多裝整套 PyTorch（約 2.5GB）。
+    # 不能寫進 pyproject.toml 的 dependencies（pip 沒辦法在那裡指定 --no-deps），所以在這裡另外裝（0.4.1 漏裝，12-07）
+    & $VenvPy -m pip install 'silero-vad==6.3' --no-deps --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) { Fail '安裝語音偵測套件 silero-vad 失敗。請確認網路後再執行一次。' }
     Ok '套件安裝完成'
 }
 
