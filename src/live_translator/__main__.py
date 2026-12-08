@@ -96,6 +96,17 @@ def main(argv: list[str] | None = None) -> None:
         for d in list_loopback_devices():
             print(f"[{d['index']}] {d['name']}  {int(d['defaultSampleRate'])}Hz {d['maxInputChannels']}ch")
     else:
+        if not args.file and not args.no_overlay:
+            # 自動更新（12-08）：有新版就下載、覆蓋、補裝後重新啟動，這個行程直接結束
+            from .autoupdate import maybe_update
+            from .config import ROOT, load_config
+
+            try:
+                if maybe_update(dict(load_config(args.config).get("update") or {}), ROOT,
+                                sys.argv[1:] if argv is None else list(argv)):
+                    return
+            except Exception as e:
+                print(f"[update] 自動更新出錯，照常啟動：{e!r}")
         from .app import run_live
 
         run_live(args.config, file=args.file, no_overlay=args.no_overlay, speed=args.speed,

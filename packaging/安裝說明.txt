@@ -38,6 +38,14 @@ Orange Live Translate — 本機即時日文／英文翻中字幕
 - 更新程式時，config.yaml、glossary.yaml 不會被覆蓋。
 
 【從舊版更新】
+0.4.4 起會自動更新：開啟程式時如果有新版，畫面上方會顯示「發現新版…下載中」，
+自動下載（約 8MB）、更新、補裝需要的套件後重新開啟，不用做任何事。
+你自己的 config.yaml、glossary.yaml、字幕紀錄不會被動到。不想自動更新：在 config.yaml 寫
+  update:
+    auto: false
+如果出現「Chrome 擴充功能是舊版」的提示，到 chrome://extensions 按 Orange Live Translate 的「重新載入」。
+
+0.4.3 以前的版本還沒有自動更新，要手動更新一次：
 1. 先關掉程式（雙擊桌面捷徑，或系統匣「結束」）。
 2. 把新的壓縮檔解壓縮，整個蓋到原本的資料夾（遇到同名檔案選「取代」）。
    你自己的 config.yaml、glossary.yaml、字幕紀錄不在壓縮檔裡，不會被蓋掉。

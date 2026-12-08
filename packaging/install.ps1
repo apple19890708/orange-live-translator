@@ -1,8 +1,9 @@
 # Orange Live Translate 安裝腳本（由「安裝.bat」呼叫）
 # 會依序：檢查顯示卡 → 準備 Python 3.12 → 建立程式環境 → 準備 Ollama → 下載翻譯與辨識模型 → 建立桌面捷徑。
 # 已經做過的步驟會自動跳過，中途失敗可以直接再執行一次。
-# 參數：-Check 只檢查環境、不下載任何東西；-SkipModels 不下載模型。
-param([switch]$Check, [switch]$SkipModels)
+# 參數：-Check 只檢查環境、不下載任何東西；-SkipModels 不下載模型；
+#       -Update 程式自動更新時用：不問任何問題（不自動安裝 Python、Ollama、畫面翻譯），補裝新版需要的套件和缺的模型。
+param([switch]$Check, [switch]$SkipModels, [switch]$Update)
 
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
@@ -12,8 +13,11 @@ $VenvPy = Join-Path $Root '.venv\Scripts\python.exe'
 function Step($m) { Write-Host ''; Write-Host "== $m" -ForegroundColor Cyan }
 function Ok($m) { Write-Host "   √ $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "   ! $m" -ForegroundColor Yellow }
-function Fail($m) { Write-Host "   × $m" -ForegroundColor Red; Read-Host '按 Enter 結束'; exit 1 }
-function AskYes($q) { $a = Read-Host "   $q（Y/N）"; return $a -match '^[Yy]' }
+function Fail($m) { Write-Host "   × $m" -ForegroundColor Red; if (-not $Update) { Read-Host '按 Enter 結束' }; exit 1 }
+function AskYes($q) {
+    if ($Update) { Write-Host "   （自動更新，不詢問）$q → 否"; return $false }
+    $a = Read-Host "   $q（Y/N）"; return $a -match '^[Yy]'
+}
 function HasWinget { return [bool](Get-Command winget -ErrorAction SilentlyContinue) }
 
 # ---------- 1. 顯示卡 ----------
@@ -26,7 +30,7 @@ if ($smi) {
     if ($mem -and $mem -lt 10000) { Warn '顯示記憶體少於 10GB：日英都用時可能不夠，會比較慢。' }
 } else {
     Warn '找不到 NVIDIA 顯示卡或驅動程式。本程式需要 NVIDIA 顯示卡（建議 12GB 以上顯示記憶體）。'
-    if (-not $Check -and -not (AskYes '仍要繼續安裝嗎？')) { exit 1 }
+    if (-not $Check -and -not $Update -and -not (AskYes '仍要繼續安裝嗎？')) { exit 1 }
 }
 
 # ---------- 2. Python 3.12 ----------
@@ -92,6 +96,11 @@ function Test-ScreenDeps {
     } catch { return $false } finally { $ErrorActionPreference = $old }
 }
 if (Test-ScreenDeps) {
+    if ($Update) {
+        # 自動更新：已經裝了畫面翻譯，就補裝新版畫面翻譯可能多需要的套件
+        & $VenvPy -m pip install -e '.[screen]' --disable-pip-version-check -q
+        if ($LASTEXITCODE -ne 0) { Fail '補裝畫面翻譯套件失敗。請確認網路後再執行一次「安裝.bat」。' }
+    }
     Ok '已安裝'
 } elseif ($Check) {
     Warn '沒有安裝（安裝時會詢問；不裝也能用聽譯和影片字幕翻譯）'
@@ -173,8 +182,8 @@ if (Test-Path $VenvPy) {
 # ---------- 6. 捷徑與擴充功能 ----------
 Step '建立桌面捷徑'
 $exe = Join-Path $Root 'OrangeLiveTranslate.exe'
-if ($Check) {
-    Ok '（檢查模式，略過）'
+if ($Check -or $Update) {
+    Ok '（檢查模式或自動更新，略過）'
 } else {
     $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Orange Live Translate.lnk'
     $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
@@ -182,6 +191,12 @@ if ($Check) {
     $sc.WorkingDirectory = $Root
     $sc.Save()
     Ok "已建立：$lnk"
+}
+
+if ($Update) {
+    Write-Host ''
+    Write-Host '自動更新完成。' -ForegroundColor Green
+    exit 0
 }
 
 Step '最後一步：安裝 Chrome 擴充功能（只要做一次）'

@@ -155,7 +155,8 @@ py -3.12 -m venv .venv
 - **不會帶到**：你的 `config.yaml`、`glossary.yaml`、`user_state.json`、`logs/`、`cache/`、評分資料。所以想讓別人也有的設定，要寫進 `config.example.yaml`／`glossary.example.yaml`。
 - 模型不放進包裡，由安裝腳本從官方來源下載（Sakura 授權不可商用）。
 - **版本號**只寫在 `VERSION`（程式、擴充功能、安裝包共用）。發新版：`packaging\bump_version.py 0.3.1` → 在 `CHANGELOG.md` 最上面寫白話更新說明 → 打包。版本不一致時打包會停下來。
-- **檢查新版**：`config.example.yaml` 的 `update.repo` 已填 `apple19890708/orange-live-translator`（0.4.0 起），使用者開啟時每天最多查一次這個專案的 GitHub Releases，有新版在系統匣通知（只開下載頁，不自動安裝）。**發新版時一定要建立 Release**（標籤 `v版本號`，例 `v0.4.1`），把 zip 和 `.sha256.txt` 一起附上；只推 commit 不會通知。
+- **自動更新**（0.4.4 起，`update.auto`，預設開）：使用者每次開啟程式時查一次 `update.repo`（`apple19890708/orange-live-translator`）的 GitHub Releases 最新版；比目前新就下載 Release 附的 `OrangeLiveTranslate-版本.zip`、用 `.sha256.txt` 核對、覆蓋程式檔（不碰 `config.yaml`、`glossary.yaml`、`logs/`）、執行 `install.ps1 -Update` 補裝套件和缺的模型（不問問題，紀錄在 `logs/update.log`），再重新開啟。下載或核對失敗就照常用舊版，同一版當天不再試。開發用的資料夾（有 `.git`）不會自動更新。`update.auto: false` 時改成只在系統匣通知（`update.check`，每天最多一次）。
+- **發新版時一定要建立 Release**（標籤 `v版本號`，例 `v0.4.4`），把 zip 和 `.sha256.txt` 一起附上（檔名不能改）；只推 commit 不會更新。新版需要的套件寫進 `pyproject.toml` 或 `install.ps1`（`-Update` 也會跑），使用者才不用自己執行安裝.bat。改了 `extension/` 的行為要調高 `server/ws.py` 的 `EXTENSION_VERSION`，使用者才會被提醒重新載入擴充功能。
 - 拿到的人可以這樣核對檔案：`Get-FileHash OrangeLiveTranslate-0.4.0.zip`，和 `.sha256.txt` 裡的值相同就沒有損壞或被改過。
 
 ## 結構

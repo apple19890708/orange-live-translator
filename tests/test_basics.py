@@ -2367,3 +2367,123 @@ def test_launcher_asks_before_closing(monkeypatch):
     monkeypatch.setattr(mod, "ask_close", lambda: True)
     mod.main()
     assert stopped == [1234]
+
+
+def _fake_release(version, tmp_path):
+    """做一個假的新版安裝包（zip＋核對檔），回傳 (release json, 檔名→路徑)。"""
+    import hashlib
+    import zipfile
+
+    z = tmp_path / f"OrangeLiveTranslate-{version}.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("OrangeLiveTranslate/VERSION", version + "\n")
+        f.writestr("OrangeLiveTranslate/src/live_translator/new_module.py", "X = 1\n")
+        f.writestr("OrangeLiveTranslate/config.yaml", "不能覆蓋使用者的設定\n")
+        f.writestr("OrangeLiveTranslate/install.ps1", "exit 0\n")
+    sha = tmp_path / f"OrangeLiveTranslate-{version}.sha256.txt"
+    sha.write_text(hashlib.sha256(z.read_bytes()).hexdigest() + f"  {z.name}\n", encoding="utf-8")
+    rel = {"tag_name": f"v{version}", "assets": [
+        {"name": z.name, "browser_download_url": f"https://example.invalid/{z.name}"},
+        {"name": sha.name, "browser_download_url": f"https://example.invalid/{sha.name}"}]}
+    return rel, {z.name: z, sha.name: sha}
+
+
+def test_autoupdate_enabled_and_assets(tmp_path):
+    """自動更新（12-08）：開發資料夾（有 .git）、auto: false、沒填 repo 都不更新；Release 要附 zip 和核對檔。"""
+    from live_translator.autoupdate import enabled, pick_assets
+
+    cfg = {"auto": True, "repo": "a/b"}
+    assert enabled(cfg, tmp_path)
+    assert not enabled({**cfg, "auto": False}, tmp_path)
+    assert not enabled({**cfg, "repo": ""}, tmp_path)
+    (tmp_path / ".git").mkdir()
+    assert not enabled(cfg, tmp_path)
+    rel, _ = _fake_release("9.9.9", tmp_path)
+    assert pick_assets(rel)[0] == "9.9.9"
+    assert pick_assets({"tag_name": "v9.9.9", "assets": []}) is None
+
+
+def test_autoupdate_update_to_copies_files_and_keeps_private(tmp_path, monkeypatch):
+    """下載→核對→解壓→覆蓋：新檔案寫進去、使用者的 config.yaml 不被覆蓋、暫存下載刪掉；核對不符就不動檔案。"""
+    import shutil
+
+    import live_translator.autoupdate as au
+
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "config.yaml").write_text("我的設定\n", encoding="utf-8")
+    rel, files = _fake_release("9.9.9", tmp_path)
+    monkeypatch.setattr(au, "download",
+                        lambda url, dst, progress=None: shutil.copy(files[url.rsplit("/", 1)[1]], dst))
+    monkeypatch.setattr(au, "run_installer", lambda r, log: 0)
+    msgs = []
+    assert au.update_to(root, *au.pick_assets(rel), msgs.append) == "ok"
+    assert (root / "src" / "live_translator" / "new_module.py").exists()
+    assert (root / "VERSION").read_text(encoding="utf-8").strip() == "9.9.9"
+    assert (root / "config.yaml").read_text(encoding="utf-8") == "我的設定\n"
+    assert not (root / "cache" / "update").exists()
+    # 核對檔對不上：不更新、不動檔案
+    root2 = tmp_path / "app2"
+    root2.mkdir()
+    files["OrangeLiveTranslate-9.9.9.sha256.txt"].write_text("0" * 64, encoding="utf-8")
+    assert au.update_to(root2, *au.pick_assets(rel), msgs.append) == "skipped"
+    assert not (root2 / "VERSION").exists()
+
+
+def test_autoupdate_zip_path_traversal_rejected(tmp_path):
+    import zipfile
+
+    import pytest
+
+    from live_translator.autoupdate import extract
+
+    z = tmp_path / "bad.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("../evil.txt", "x")
+    with pytest.raises(ValueError):
+        extract(z, tmp_path / "out")
+
+
+def test_autoupdate_flow_restart_and_no_retry_same_day(tmp_path, monkeypatch):
+    """有新版：更新成功就重新啟動並回傳 True；失敗（還沒動檔案）就照常啟動，當天同一版不再試。"""
+    import live_translator.autoupdate as au
+    import live_translator.user_state as us
+
+    monkeypatch.setattr(us, "PATH", tmp_path / "user_state.json")
+    rel, _ = _fake_release("99.0.0", tmp_path)
+
+    class UI:
+        def say(self, t):
+            pass
+
+        def run_bg(self, fn):
+            return fn()
+
+        def done(self, t, ms=0):
+            pass
+
+    relaunched = []
+    cfg = {"auto": True, "repo": "a/b"}
+    ok = au.maybe_update(cfg, tmp_path, ["x"], fetch=lambda r: rel, run=lambda *a: "ok",
+                         relaunch=lambda root, argv: relaunched.append(argv), ui_factory=UI)
+    assert ok and relaunched == [["x"]]
+    ok = au.maybe_update(cfg, tmp_path, [], fetch=lambda r: rel, run=lambda *a: "skipped",
+                         relaunch=lambda root, argv: relaunched.append(argv), ui_factory=UI)
+    assert not ok and len(relaunched) == 1
+    tried = []
+    au.maybe_update(cfg, tmp_path, [], fetch=lambda r: rel, run=lambda *a: tried.append(1) or "ok",
+                    relaunch=lambda root, argv: None, ui_factory=UI)
+    assert tried == []   # 今天已經失敗過
+    old, _ = _fake_release("0.0.1", tmp_path)
+    assert au.find_update(cfg, tmp_path, fetch=lambda r: old) is None   # 不比目前新
+
+
+def test_install_script_update_mode_never_prompts():
+    """自動更新在背景執行 install.ps1 -Update：不能停下來等輸入。"""
+    from pathlib import Path
+
+    ps = (Path(__file__).resolve().parents[1] / "packaging" / "install.ps1").read_text(encoding="utf-8-sig")
+    assert "[switch]$Update" in ps
+    for line in ps.splitlines():
+        if "Read-Host" in line:
+            assert "$Update" in line or "$Check" in line or "$q" in line, line

@@ -596,7 +596,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
 
     from PySide6.QtWidgets import QApplication
 
-    app = QApplication([])
+    app = QApplication.instance() or QApplication([])   # 自動更新的小視窗可能已經建立過
     app.setQuitOnLastWindowClosed(False)
     from .overlay.window import OverlayWindow
 

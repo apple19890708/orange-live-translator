@@ -125,7 +125,8 @@ screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊�
   # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 kha-white/manga-ocr-base（約 450MB）
 
 update:
-  check: true                  # 開啟時檢查有沒有新版（每天最多一次，只查 GitHub Releases、不送任何使用者資料；有新版只在系統匣通知，不會自動下載）
+  auto: true                   # 開啟時自動更新（12-08）：有新版就下載、核對、覆蓋程式檔、補裝套件後重新開啟（不碰 config.yaml、glossary.yaml、紀錄）。只查 GitHub Releases、不送任何使用者資料；開發用的資料夾（有 .git）不會自動更新。false＝只通知
+  check: true                  # auto 關閉時：開啟時檢查有沒有新版（每天最多一次），有新版在系統匣通知、不會自動下載
   repo: apple19890708/orange-live-translator  # 發佈新版的 GitHub 專案（帳號/專案名稱）；空白＝不檢查。要在這個專案建立 Release（標籤 v版本號）才會通知
 
 log:
