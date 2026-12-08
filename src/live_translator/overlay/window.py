@@ -5,7 +5,7 @@ from collections import OrderedDict
 from typing import Callable
 
 from PySide6.QtCore import QObject, QPoint, QPropertyAnimation, QRectF, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QApplication, QLabel, QMenu, QSystemTrayIcon, QTextBrowser,
                                QVBoxLayout, QWidget)
 
@@ -277,6 +277,7 @@ class OverlayWindow(QWidget):
         self.update_url = url
         self.act_update.setText(f"有新版 {version}：開啟下載頁…")
         self.act_update.setVisible(True)
+        self._balloon = "update"
         self.tray.showMessage("Orange Live Translate", f"有新版 {version}，點這裡開啟下載頁",
                               QSystemTrayIcon.Information, 8000)
 
@@ -796,10 +797,34 @@ class OverlayWindow(QWidget):
         from .. import __version__
 
         self.tray = QSystemTrayIcon(_make_icon(), self)
-        self.tray.setToolTip(f"Orange Live Translate {__version__}")
+        self.tray.setToolTip(f"Orange Live Translate {__version__}\n按一下開啟選單（最下面是「結束」）")
         self.tray.setContextMenu(self.menu)
-        self.tray.messageClicked.connect(self._open_update)
+        # 左鍵也開選單（12-08 使用者：想要好找的地方關閉程式，不要再點一次 exe）
+        self.tray.activated.connect(self._tray_clicked)
+        self._balloon = ""   # 目前的系統匣通知是哪一種：點「有新版」才開下載頁
+        self.tray.messageClicked.connect(self._message_clicked)
         self.tray.show()
+        # 剛開始用的前 3 次開啟：提醒程式在右下角系統匣、從那裡結束（測試的 offscreen 不算次數）
+        n = int(self.settings.value("tray_hint_shown", 0) or 0)
+        if n < 3 and QApplication.platformName() != "offscreen":
+            self.settings.setValue("tray_hint_shown", n + 1)
+            QTimer.singleShot(1500, self._show_tray_hint)
+
+    def _tray_clicked(self, reason) -> None:
+        if reason == QSystemTrayIcon.Trigger:   # 左鍵單擊（右鍵 Qt 會自己開選單）
+            self.menu.popup(QCursor.pos())
+
+    def _show_tray_hint(self) -> None:
+        if self._balloon == "update":   # 已經在顯示「有新版」就不蓋掉
+            return
+        self._balloon = "hint"
+        self.tray.showMessage("Orange Live Translate 已開啟",
+                              "程式在右下角的「譯」圖示（看不到時按 ^ 展開）。\n按一下圖示可以設定或「結束」。",
+                              QSystemTrayIcon.Information, 6000)
+
+    def _message_clicked(self) -> None:
+        if self._balloon == "update":
+            self._open_update()
 
     # ---- 辨識模型 ----
     def set_engine(self, kind: str) -> None:

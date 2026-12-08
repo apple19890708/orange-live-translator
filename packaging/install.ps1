@@ -194,6 +194,6 @@ if (-not $Check) {
     Write-Host '      （資料夾路徑已複製，可以直接貼上）'
 }
 Write-Host ''
-Write-Host '完成！雙擊桌面的「Orange Live Translate」開啟；再雙擊一次就關閉。' -ForegroundColor Green
+Write-Host '完成！雙擊桌面的「Orange Live Translate」開啟；要關閉時在右下角「譯」圖示按一下 →「結束」。' -ForegroundColor Green
 Write-Host '在 YouTube 等影片分頁按擴充功能的「聽譯這個分頁」就會出現中文字幕。'
 if (-not $Check) { Read-Host '按 Enter 結束' }

@@ -1,4 +1,6 @@
-"""OrangeLiveTranslate.exe：雙擊開啟即時翻譯；已經在執行時，雙擊就關閉。
+"""OrangeLiveTranslate.exe：雙擊開啟即時翻譯；已經在執行時再雙擊，會先問要不要關閉。
+
+平常從右下角系統匣「譯」圖示 →「結束」關閉（12-08 使用者：再點一次 exe 關閉不直覺）。
 
 只用標準函式庫，打包出來很小。實際程式仍然用專案裡 .venv 的 Python 執行，
 所以改程式碼不用重新打包 exe。
@@ -13,7 +15,7 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
-APP_TITLE = "即時翻譯字幕"
+APP_TITLE = "Orange Live Translate"
 PORT = 8765
 
 
@@ -43,6 +45,14 @@ def toast(text: str, ms: int = 2000, error: bool = False) -> None:
         fn(None, text, APP_TITLE, flags, 0, 0 if error else ms)
     except Exception:
         user32.MessageBoxW(None, text, APP_TITLE, flags)
+
+
+def ask_close() -> bool:
+    """程式已在執行時再點 exe：問要不要關閉（是／否），避免不小心關掉正在聽譯的程式。"""
+    MB_YESNO, MB_ICONQUESTION, MB_TOPMOST, MB_DEFBUTTON2, IDYES = 0x4, 0x20, 0x40000, 0x100, 6
+    text = ("Orange Live Translate 正在執行。\n要關閉嗎？\n\n"
+            "（平常可以從右下角的「譯」圖示 →「結束」關閉）")
+    return user32.MessageBoxW(None, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDYES
 
 
 def process_image(pid: int) -> str:
@@ -161,7 +171,8 @@ def start() -> None:
         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
     )
     PID_FILE.write_text(str(proc.pid))
-    toast("即時翻譯啟動中…\n字幕視窗會出現在螢幕下方，載入模型約 10 秒。\n再點一次 OrangeLiveTranslate.exe 即可關閉。", ms=3500)
+    toast("即時翻譯啟動中…\n字幕視窗會出現在螢幕下方，載入模型約 10 秒。\n"
+          "要關閉時：右下角的「譯」圖示 →「結束」。", ms=3500)
 
 
 def main() -> None:
@@ -171,7 +182,8 @@ def main() -> None:
         return
     pid = running_pid()
     if pid:
-        stop(pid)
+        if ask_close():
+            stop(pid)
     else:
         start()
 

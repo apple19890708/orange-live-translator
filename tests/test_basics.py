@@ -2317,3 +2317,53 @@ def test_install_script_installs_silero_vad():
     ps = (root / "packaging" / "install.ps1").read_text(encoding="utf-8-sig")
     line = next((x for x in ps.splitlines() if "pip install" in x and "silero-vad" in x), "")
     assert line and "--no-deps" in line
+
+
+def test_tray_left_click_opens_menu_and_hint_balloon():
+    """系統匣「譯」圖示左鍵也開選單（12-08）；提醒通知被點不會開下載頁，只有「有新版」才會。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    from live_translator.config import load_config
+    from live_translator.overlay.window import OverlayWindow
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    w = OverlayWindow(load_config().overlay)
+    shown, opened = [], []
+    w.menu.popup = lambda pos: shown.append(pos)
+    w._open_update = lambda: opened.append(1)
+    w._tray_clicked(QSystemTrayIcon.Context)
+    assert shown == []
+    w._tray_clicked(QSystemTrayIcon.Trigger)
+    assert len(shown) == 1
+    w._balloon = "hint"
+    w._message_clicked()
+    assert opened == []
+    w._balloon = "update"
+    w._message_clicked()
+    assert opened == [1]
+
+
+def test_launcher_asks_before_closing(monkeypatch):
+    """exe 在程式執行中再點：先問要不要關閉，回答「否」不能關（12-08）。"""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "launcher" / "launcher.py"
+    spec = importlib.util.spec_from_file_location("launcher_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    stopped, started = [], []
+    monkeypatch.setattr(mod.kernel32, "CreateMutexW", lambda *a: None, raising=False)
+    monkeypatch.setattr(mod.kernel32, "GetLastError", lambda: 0, raising=False)
+    monkeypatch.setattr(mod, "running_pid", lambda: 1234)
+    monkeypatch.setattr(mod, "stop", lambda pid: stopped.append(pid))
+    monkeypatch.setattr(mod, "start", lambda: started.append(1))
+    monkeypatch.setattr(mod, "ask_close", lambda: False)
+    mod.main()
+    assert stopped == [] and started == []
+    monkeypatch.setattr(mod, "ask_close", lambda: True)
+    mod.main()
+    assert stopped == [1234]
