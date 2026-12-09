@@ -1318,7 +1318,7 @@ def test_overlay_visibility_modes():
 
 
 def test_overlay_idle_hide_and_hover():
-    """浮動視窗：聽譯中一段時間沒有字幕就藏起來，新字幕進來再出現；看舊字幕時不藏。滑鼠移上去變淡的設定值有讀到。"""
+    """浮動視窗：聽譯中一段時間沒有字幕就藏起來，新字幕進來再出現；看舊字幕時不藏。滑鼠移上去預設不變淡。"""
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1341,7 +1341,7 @@ def test_overlay_idle_hide_and_hover():
     w.scroll = 1   # 正在看舊字幕：時間到也不藏
     w._on_idle()
     assert not w.idle
-    assert w.hover_opacity == float(cfg.get("hover_opacity", 0.25)) < 1
+    assert w.hover_opacity == float(cfg.get("hover_opacity", 1.0)) == 1   # 12-09 預設不變淡
     assert set_capture_hidden(0, True) is False   # 沒有視窗代號時不會出錯
 
 
@@ -2487,3 +2487,189 @@ def test_install_script_update_mode_never_prompts():
     for line in ps.splitlines():
         if "Read-Host" in line:
             assert "$Update" in line or "$Check" in line or "$q" in line, line
+
+
+def test_overlay_toolbar_and_width(monkeypatch, tmp_path):
+    """字幕視窗上方工具列和拉寬度（12-09）：按鈕和系統匣同步、寬度有上下限、高度跟著換行。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QSettings
+    from PySide6.QtWidgets import QApplication
+
+    import live_translator.overlay.window as W
+    from live_translator.config import load_config
+    from live_translator.events import SubtitleEvent as E
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    ini = str(tmp_path / "overlay.ini")   # 不碰使用者真正的設定
+    monkeypatch.setattr(W, "QSettings", lambda org, name: QSettings(ini, QSettings.IniFormat))
+    paused = []
+    w = W.OverlayWindow(load_config().overlay, on_pause=paused.append, language="ja")
+    assert not w.bar.shown                      # 平常收起來
+    assert w.bar.btn_lang.text().startswith("日文")
+    w.bar.btn_rec.click()                       # 工具列的暫停鈕＝系統匣的「暫停」
+    assert paused == [True] and w.act_pause.isChecked() and w.bar.btn_rec.paused
+    w.act_pause.setChecked(False)
+    assert paused == [True, False] and not w.bar.btn_rec.paused
+    w._sync_language("en")
+    assert w.bar.btn_lang.text().startswith("英文")
+    assert "辨識模型" not in [a.text() for a in w.menu.actions()]   # 12-09 拿掉動畫腔後不再有選單
+
+    w._on_event(E(1, "translated", "長い" * 30, "這是一句很長很長的翻譯" * 5, 0, 3))
+    w.set_width(1400)
+    w._fit_height()
+    h_wide = w.height()
+    w.set_width(100)                            # 太窄：停在最小寬度
+    w._fit_height()
+    assert w.width() == W.MIN_WIDTH and w.height() > h_wide
+    w.set_width(10 ** 6)
+    assert w.width() <= w._max_width()
+
+    w.set_width(900)
+    w._show_bar(False)
+    assert w._edge_at(QPoint(3, 100)) == "left" and w._edge_at(QPoint(897, 100)) == "right"
+    assert w._edge_at(QPoint(450, 100)) is None and w._edge_at(QPoint(3, 5)) is None   # 收起來的工具列那條不算
+    w.set_opacity(0.45)
+    assert QSettings(ini, QSettings.IniFormat).value("opacity") is not None
+    w._fill_settings_menu()
+    names = [a.text() for a in w.settings_menu.actions()]
+    assert "字的大小" in names and "顯示原文" in names
+
+
+def test_history_window_font_size(monkeypatch, tmp_path):
+    """字幕紀錄視窗可以調字的大小（12-09）：按鈕、Ctrl＋滾輪，有上下限，會記住，重畫後內容還在。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    import live_translator.overlay.window as W
+    from live_translator.events import SubtitleEvent as E
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    ini = str(tmp_path / "history.ini")   # 不碰使用者真正的設定
+    monkeypatch.setattr(W, "QSettings", lambda org, name: QSettings(ini, QSettings.IniFormat))
+    h = W.HistoryWindow()
+    assert h.font_size == W.HISTORY_FONT[1]
+    h.set_items([E(1, "translated", "こんにちは", "你好", 0, 1)])
+    h.btn_bigger.click()
+    assert h.font_size == W.HISTORY_FONT[1] + 1 and "你好" in h.view.toPlainText()
+    wheel = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, -120), Qt.NoButton,
+                        Qt.ControlModifier, Qt.NoScrollPhase, False)
+    h.eventFilter(h.view.viewport(), wheel)
+    assert h.font_size == W.HISTORY_FONT[1]
+    h.set_font_size(999)
+    assert h.font_size == W.HISTORY_FONT[2] and not h.btn_bigger.isEnabled()
+    assert W.HistoryWindow().font_size == W.HISTORY_FONT[2]   # 重開還記得
+
+
+def test_overlay_narrow_and_hidden_by_history(monkeypatch, tmp_path):
+    """字幕視窗可以拉很窄（工具列藏起圖示和語言膠囊）；開著字幕紀錄時先藏起字幕視窗，關掉再出現（12-09）。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    import live_translator.overlay.window as W
+    from live_translator.config import load_config
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    ini = str(tmp_path / "s.ini")   # 不碰使用者真正的設定
+    monkeypatch.setattr(W, "QSettings", lambda org, name: QSettings(ini, QSettings.IniFormat))
+    w = W.OverlayWindow(load_config().overlay)
+    w.set_width(300)
+    assert w.width() == 300 and w.bar.logo.isHidden() and w.bar.pill.isHidden()
+    w.set_width(900)
+    assert not w.bar.logo.isHidden() and not w.bar.pill.isHidden()
+
+    w.visibility, w.listening = "always", True
+    assert w.should_show()
+    w.open_history()
+    assert not w.should_show() and not w.isVisible()
+    w.history_win.chk_hide.setChecked(False)          # 不想藏：取消勾選
+    assert w.should_show() and w.isVisible()
+    w.history_win.chk_hide.setChecked(True)
+    assert not w.isVisible()
+    w.history_win.close()                              # 關掉紀錄：字幕視窗回來
+    assert w.should_show() and w.isVisible()
+    w.hide()
+
+
+def test_history_window_follows_latest(monkeypatch, tmp_path):
+    """字幕紀錄自動捲到最新；使用者往上捲就停在那裡，捲回最底下再跟著（12-09）。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QAbstractSlider, QApplication
+
+    import live_translator.overlay.window as W
+    from live_translator.events import SubtitleEvent as E
+
+    app = QApplication.instance() or QApplication([])
+    ini = str(tmp_path / "h.ini")   # 不碰使用者真正的設定
+    monkeypatch.setattr(W, "QSettings", lambda org, name: QSettings(ini, QSettings.IniFormat))
+    h = W.HistoryWindow()
+    h.resize(500, 300)
+    h.show()
+    bar = h.view.verticalScrollBar()
+    items = [E(i, "translated", f"文{i}" * 5, f"譯文{i}" * 5, i, i + 1) for i in range(1, 60)]
+
+    def add(n):
+        items.extend(E(i, "translated", f"文{i}", f"譯{i}", i, i + 1) for i in range(len(items) + 1, len(items) + 1 + n))
+        h.set_items(items)
+        for _ in range(5):
+            app.processEvents()
+
+    add(0)
+    assert bar.maximum() > 0 and bar.value() == bar.maximum()   # 一打開就在最新
+    add(10)
+    assert bar.value() == bar.maximum()                          # 新字幕進來：跟著到最新
+    bar.triggerAction(QAbstractSlider.SliderPageStepSub)         # 使用者往上捲
+    stay = bar.value()
+    assert 0 < stay < bar.maximum()
+    add(10)
+    assert bar.value() == stay                                   # 停在原處
+    bar.triggerAction(QAbstractSlider.SliderToMaximum)           # 捲回最底下
+    add(10)
+    assert bar.value() == bar.maximum()
+    h.hide()
+
+
+def test_overlay_minimize_to_bubble(monkeypatch, tmp_path):
+    """工具列「—」縮小成小圓鈕，按一下展開回原位；縮小時新字幕不會讓字幕視窗跳出來（12-09）。"""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    import live_translator.overlay.window as W
+    from live_translator.config import load_config
+    from live_translator.events import SubtitleEvent as E
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    ini = str(tmp_path / "m.ini")   # 不碰使用者真正的設定
+    monkeypatch.setattr(W, "QSettings", lambda org, name: QSettings(ini, QSettings.IniFormat))
+    w = W.OverlayWindow(load_config().overlay)
+    w.visibility, w.listening = "always", True
+    w.move(100, 200)
+    w._update_visible()
+    assert w.isVisible()
+    w.bar.btn_min.click()
+    assert w.minimized and not w.isVisible() and w.bubble.isVisible()
+    w._on_event(E(1, "translated", "こんにちは", "你好", 0, 1))
+    assert not w.isVisible()                    # 縮小時不會被新字幕叫出來
+    w.act_pause.setChecked(True)
+    assert w.bubble.paused
+    w.bubble.on_restore()
+    assert not w.minimized and w.isVisible() and not w.bubble.isVisible()
+    assert (w.x(), w.y()) == (100, 200)         # 回到原本的位置
+    w.minimize()
+    w._apply_visibility_mode("auto")            # 系統匣改顯示方式：取消縮小
+    assert not w.minimized and not w.bubble.isVisible()
+    w.hide()

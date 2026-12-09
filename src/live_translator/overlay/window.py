@@ -1,18 +1,25 @@
-"""PySide6 浮動字幕視窗：置頂、半透明、可拖曳，可切換滑鼠穿透。系統匣選單控制。"""
+"""PySide6 浮動字幕視窗：置頂、半透明、可拖曳、左右邊緣可以拉寬度，可切換滑鼠穿透。
+滑鼠移到字幕上會出現工具列（toolbar.py）；系統匣選單有全部選項。"""
 from __future__ import annotations
 
 from collections import OrderedDict
 from typing import Callable
 
-from PySide6.QtCore import QObject, QPoint, QPropertyAnimation, QRectF, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import (QApplication, QLabel, QMenu, QSystemTrayIcon, QTextBrowser,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QObject, QPoint, QPropertyAnimation, QRectF, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QKeySequence, QPainter,
+                           QPainterPath, QPixmap, QShortcut)
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLayout, QMenu, QPushButton,
+                               QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget, QCheckBox)
 
 from ..events import SubtitleEvent
+from .toolbar import BAR_H, Toolbar
 
 
 VISIBILITY = {"auto": "只在聽譯時顯示", "always": "一直顯示", "hidden": "隱藏"}
+MIN_WIDTH = 280        # 12-09 使用者要能縮小；窄的時候工具列會藏起圖示和語言膠囊（toolbar.py）
+EDGE = 8               # 左右邊緣幾個像素內可以拉寬度
+FONT_SIZES = (("小", 20), ("中", 26), ("大", 32), ("特大", 40))
+OPACITIES = (("淡", 0.45), ("中", 0.75), ("深", 0.9))
 
 
 def should_show(mode: str, listening: bool | None, idle: bool = False) -> bool:
@@ -79,25 +86,156 @@ def _fmt_time(t: float) -> str:
     return f"{t // 3600:d}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60:02d}:{t % 60:02d}"
 
 
-class HistoryWindow(QWidget):
-    """完整字幕紀錄：可捲動、可選取複製。停在最底下時會自動跟著新字幕捲動。"""
+HISTORY_FONT = (10, 15, 40)   # 字幕紀錄字的大小：最小、預設、最大（px）
 
-    def __init__(self, font_size: int = 15):
+
+class HistoryWindow(QWidget):
+    """完整字幕紀錄：可捲動、可選取複製。停在最底下時會自動跟著新字幕捲動。
+    字的大小：上方 －／＋ 按鈕、Ctrl＋滾輪、Ctrl＋加減號（12-09 使用者），會記住。"""
+
+    def __init__(self, font_size: int | None = None):
         super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
         self.setWindowTitle("字幕紀錄 - Orange Live Translate")
         self.resize(640, 720)
+        self.settings = QSettings("live-translator", "history")
+        try:
+            size = int(self.settings.value("font_size", font_size or HISTORY_FONT[1]))
+        except (TypeError, ValueError):
+            size = HISTORY_FONT[1]
+        self.font_size = max(HISTORY_FONT[0], min(HISTORY_FONT[2], size))
+        self._items: list[SubtitleEvent] = []
+        self._flagged: set[int] = set()
+        # 開著字幕紀錄時先把字幕視窗藏起來（同樣的字不用看兩次，12-09 使用者）；OverlayWindow 設定 on_change
+        self.on_change: Callable[[], None] | None = None
+        self.hide_overlay = str(self.settings.value("hide_overlay", True)).lower() in ("true", "1")
+
+        bar = QWidget(self)
+        bar.setStyleSheet(
+            "QWidget { background:#202022; color:#bbb; font-family:'Microsoft JhengHei UI'; font-size:13px; }"
+            "QPushButton { background:#2e2e32; color:#eee; border:1px solid #444; border-radius:6px;"
+            " min-width:28px; min-height:24px; font-size:15px; }"
+            "QPushButton:hover { background:#3a3a40; }")
+        hl = QHBoxLayout(bar)
+        hl.setContentsMargins(10, 6, 10, 6)
+        hl.setSpacing(6)
+        hl.addWidget(QLabel("字的大小"))
+        self.btn_smaller = QPushButton("－")
+        self.btn_smaller.setToolTip("字變小（Ctrl＋滾輪往下、Ctrl＋減號）")
+        self.btn_smaller.clicked.connect(lambda: self.set_font_size(self.font_size - 1))
+        self.size_label = QLabel()
+        self.size_label.setMinimumWidth(28)
+        self.size_label.setAlignment(Qt.AlignCenter)
+        self.btn_bigger = QPushButton("＋")
+        self.btn_bigger.setToolTip("字變大（Ctrl＋滾輪往上、Ctrl＋加號）")
+        self.btn_bigger.clicked.connect(lambda: self.set_font_size(self.font_size + 1))
+        for w in (self.btn_smaller, self.size_label, self.btn_bigger):
+            hl.addWidget(w)
+        hl.addStretch(1)
+        self.chk_hide = QCheckBox("開著紀錄時隱藏字幕視窗")
+        self.chk_hide.setChecked(self.hide_overlay)
+        self.chk_hide.toggled.connect(self._toggle_hide_overlay)
+        hl.addWidget(self.chk_hide)
+
         self.view = QTextBrowser(self)
         self.view.setOpenLinks(False)
-        self.view.setStyleSheet(
-            f"QTextBrowser {{ background:#161616; color:#eee; font-size:{font_size}px;"
-            " font-family:'Microsoft JhengHei UI'; border:none; padding:8px; }}")
+        self.view.viewport().installEventFilter(self)   # Ctrl＋滾輪改字的大小
+        # 自動捲到最新（12-09 使用者）：停在最底下就跟著新字幕；往上捲了就停在那裡，捲回最底下再恢復。
+        # 文字排版是延後做的，所以等捲軸範圍變了（rangeChanged）再決定要捲到哪裡
+        self._follow = True
+        self._anchor: float = 0.0          # 沒跟著最新時要停的位置（像素）
+        self._anchor_ratio: float | None = None   # 改字的大小時：停在原本的比例
+        self._quiet = False                # 程式自己捲動時，不當成使用者捲動
+        self._user = False                 # 只有使用者的動作（滾輪、拖捲軸、按鍵）才算；排版完自己跳的不算
+        vbar = self.view.verticalScrollBar()
+        vbar.actionTriggered.connect(self._on_user_action)
+        vbar.valueChanged.connect(self._on_scroll)
+        vbar.rangeChanged.connect(self._on_range)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(bar)
         lay.addWidget(self.view)
-        self.settings = QSettings("live-translator", "history")
+        for keys, step in (("Ctrl+=", 1), ("Ctrl++", 1), ("Ctrl+-", -1)):
+            QShortcut(QKeySequence(keys), self, activated=lambda d=step: self.set_font_size(self.font_size + d))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.set_font_size(HISTORY_FONT[1]))
         geo = self.settings.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+        self._apply_font()
+
+    def _toggle_hide_overlay(self, on: bool) -> None:
+        self.hide_overlay = on
+        self.settings.setValue("hide_overlay", on)
+        self._changed()
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._changed()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._changed()
+
+    def set_font_size(self, size: int) -> None:
+        size = max(HISTORY_FONT[0], min(HISTORY_FONT[2], int(size)))
+        if size == self.font_size:
+            return
+        self.font_size = size
+        self.settings.setValue("font_size", size)
+        self._apply_font()
+
+    def _apply_font(self) -> None:
+        self.view.setStyleSheet(
+            f"QTextBrowser {{ background:#161616; color:#eee; font-size:{self.font_size}px;"
+            " font-family:'Microsoft JhengHei UI'; border:none; padding:8px; }}")
+        self.size_label.setText(str(self.font_size))
+        self.btn_smaller.setEnabled(self.font_size > HISTORY_FONT[0])
+        self.btn_bigger.setEnabled(self.font_size < HISTORY_FONT[2])
+        if self._items:   # 重畫；沒跟著最新時，捲動位置按比例保留
+            bar = self.view.verticalScrollBar()
+            if not self._follow:
+                self._anchor_ratio = bar.value() / bar.maximum() if bar.maximum() else 1.0
+            self._render()
+            self._on_range(bar.minimum(), bar.maximum())
+
+    def _set_scroll(self, v: int) -> None:
+        self._quiet = True
+        self.view.verticalScrollBar().setValue(v)
+        self._quiet = False
+
+    def _on_user_action(self, _action: int) -> None:
+        self._user = True
+
+    def _on_scroll(self, v: int) -> None:
+        user, self._user = self._user, False
+        if self._quiet or not user:
+            if not self._quiet:   # 文字框自己跳（例如排版後捲到游標）：拉回該停的地方
+                QTimer.singleShot(0, lambda: self._on_range(0, self.view.verticalScrollBar().maximum()))
+            return
+        bar = self.view.verticalScrollBar()
+        self._follow = v >= bar.maximum() - 4
+        self._anchor = v
+        self._anchor_ratio = None
+
+    def _on_range(self, _lo: int, hi: int) -> None:
+        if self._follow:
+            self._set_scroll(hi)
+        elif self._anchor_ratio is not None:
+            self._set_scroll(round(self._anchor_ratio * hi))
+        else:
+            self._set_scroll(min(int(self._anchor), hi))
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.Wheel and e.modifiers() & Qt.ControlModifier:
+            dy = e.angleDelta().y()
+            if dy:
+                self.set_font_size(self.font_size + (1 if dy > 0 else -1))
+            return True
+        return super().eventFilter(obj, e)
 
         # 每句後面的「⚑」：點了就標記「這句怪怪的」（OverlayWindow 設定 on_flag(id)）
         self.on_flag: Callable[[int], None] | None = None
@@ -109,29 +247,90 @@ class HistoryWindow(QWidget):
             self.on_flag(int(s[5:]))
 
     @staticmethod
-    def _html(ev: SubtitleEvent, flagged: bool = False) -> str:
+    def _html(ev: SubtitleEvent, flagged: bool = False, small: int = 12) -> str:
         from html import escape
 
         tgt = escape(ev.target) if ev.state == "translated" else "<span style='color:#777'>翻譯中…</span>"
         mark = ""
         if ev.state == "translated":
-            mark = (" <span style='color:#E8552B;font-size:12px'>✓ 已標記</span>" if flagged else
-                    f" <a href='flag:{ev.id}' style='color:#777;font-size:12px;text-decoration:none'>⚑ 這句怪怪的</a>")
-        return (f"<div style='margin-bottom:10px'><span style='color:#6a9fd8;font-size:12px'>"
+            mark = (f" <span style='color:#E8552B;font-size:{small}px'>✓ 已標記</span>" if flagged else
+                    f" <a href='flag:{ev.id}' style='color:#777;font-size:{small}px;text-decoration:none'>⚑ 這句怪怪的</a>")
+        return (f"<div style='margin-bottom:10px'><span style='color:#6a9fd8;font-size:{small}px'>"
                 f"{_fmt_time(ev.start)}</span> <span style='color:#aaa'>{escape(ev.source)}</span><br>"
                 f"<b>{tgt}</b>{mark}</div>")
 
+    def _render(self) -> None:
+        small = max(9, round(self.font_size * 0.8))   # 時間、「這句怪怪的」跟著字的大小
+        self._quiet = True   # setHtml 會把捲軸歸零，不是使用者捲的
+        try:
+            self.view.setHtml("".join(self._html(e, e.id in self._flagged, small) for e in self._items))
+        finally:
+            self._quiet = False
+
     def set_items(self, items: list[SubtitleEvent], flagged: set[int] | None = None) -> None:
-        flagged = flagged or set()
+        self._items = list(items)
+        self._flagged = set(flagged or ())
+        self._render()
         bar = self.view.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
-        old = bar.value()
-        self.view.setHtml("".join(self._html(e, e.id in flagged) for e in items))
-        bar.setValue(bar.maximum() if at_bottom else old)
+        self._on_range(bar.minimum(), bar.maximum())
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())
         super().closeEvent(e)
+
+
+class MiniBubble(QWidget):
+    """字幕視窗縮小後的小圓鈕（12-09 使用者）：可以拖曳，按一下展開字幕視窗。"""
+
+    SIZE = 68   # 12-09 使用者：44 太小
+
+    def __init__(self, on_restore: Callable[[], None]):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("字幕已縮小：按一下展開（可以拖曳移動）")
+        self.on_restore = on_restore
+        self.paused = False
+        self._icon = _make_icon(96).pixmap(96, 96)
+        self._press: QPoint | None = None
+        self._moved = False
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(QColor(255, 255, 255, 60))
+        p.setBrush(QColor(28, 28, 31, 230))
+        p.drawEllipse(r)
+        p.drawPixmap(QRectF(r.center().x() - 21, r.center().y() - 21, 42, 42), self._icon,
+                     QRectF(self._icon.rect()))
+        # 右下角小圓點：紅＝聽譯中，灰＝暫停
+        p.setPen(QColor(28, 28, 31))
+        p.setBrush(QColor("#5a5a5e") if self.paused else QColor("#e5484d"))
+        p.drawEllipse(QRectF(r.right() - 19, r.bottom() - 19, 17, 17))
+        p.end()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._press = e.globalPosition().toPoint() - self.pos()
+            self._start = e.globalPosition().toPoint()
+            self._moved = False
+
+    def mouseMoveEvent(self, e):
+        if self._press is not None:
+            gp = e.globalPosition().toPoint()
+            if (gp - self._start).manhattanLength() > 4:
+                self._moved = True
+            if self._moved:
+                self.move(gp - self._press)
+
+    def mouseReleaseEvent(self, e):
+        if self._press is not None and not self._moved:
+            self.on_restore()
+        self._press = None
 
 
 class OverlayWindow(QWidget):
@@ -167,6 +366,10 @@ class OverlayWindow(QWidget):
         self.click_through = False
         self.paused = False
         self.settings = QSettings("live-translator", "overlay")
+        try:   # 工具列「字幕外觀」調過背景深淺就以那個為準
+            self.opacity = float(self.settings.value("opacity", self.opacity))
+        except (TypeError, ValueError):
+            pass
         # 什麼時候顯示字幕視窗（11-26 使用者：只看影片字幕翻譯時，這條空的視窗一直擋著）
         #   auto＝只在聽譯時顯示（預設）、always＝一直顯示、hidden＝隱藏（字幕紀錄、系統匣照常）
         self.visibility = str(self.settings.value("visibility", cfg.get("visibility", "auto")))
@@ -176,15 +379,15 @@ class OverlayWindow(QWidget):
 
         # 沒人說話時自動隱藏（auto 模式）：最後一則字幕後 idle_hide_sec 秒；0＝不隱藏
         self.idle = False
-        self.idle_hide_sec = float(self.settings.value("idle_hide_sec", cfg.get("idle_hide_sec", 8)))
+        self.idle_hide_sec = float(self.settings.value("idle_hide_sec", cfg.get("idle_hide_sec", 0)))   # 12-09 預設不藏
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.timeout.connect(self._on_idle)
         # 滑鼠停在字幕上一下就變淡，看得到、點得到下面的影片；用滾輪、拖曳時恢復
-        self.hover_opacity = float(cfg.get("hover_opacity", 0.25))
+        self.hover_opacity = float(cfg.get("hover_opacity", 1.0))   # 12-09 使用者：滑鼠移上去不要變淡
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
-        self._hover_timer.timeout.connect(lambda: self._fade_to(self.hover_opacity))
+        self._hover_timer.timeout.connect(self._hover_fade)
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(250)
         # 錄影、截圖時不拍到字幕（預設關：有人就是要錄有字幕的畫面）
@@ -193,10 +396,28 @@ class OverlayWindow(QWidget):
 
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle("Orange Live Translate")
-        self.resize(int(cfg.get("width", 1100)), 10)
+        # 寬度可以從左右邊緣拉（12-09 使用者），拉過就記住；高度跟著字幕行數
+        self.setMinimumWidth(MIN_WIDTH)
+        self.resize(self._initial_width(), 10)
+        self.setMouseTracking(True)
+        self._resize_edge: tuple | None = None   # 正在拉寬度：(哪一邊, 起點 x, 原本的位置與大小)
+        self._last_w = self.width()
+        # 工具列：滑鼠移到字幕上才出現，移開 1.2 秒後收起來
+        self._bar_timer = QTimer(self)
+        self._bar_timer.setSingleShot(True)
+        self._bar_timer.timeout.connect(self._maybe_hide_bar)
 
-        self.layout_ = QVBoxLayout(self)
-        self.layout_.setContentsMargins(18, 10, 18, 10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 10)
+        outer.setSpacing(0)
+        outer.setSizeConstraint(QLayout.SetNoConstraint)
+        self.bar = Toolbar(_make_icon(52).pixmap(52, 52), self)
+        outer.addWidget(self.bar)
+        body = QWidget(self)
+        body.setMouseTracking(True)
+        outer.addWidget(body)
+        self.layout_ = QVBoxLayout(body)
+        self.layout_.setContentsMargins(18, 2, 18, 0)
         self.layout_.setSpacing(2)
         # 字的大小：使用引導或系統匣調過就以那個為準（存在 QSettings），否則用設定檔
         self.font_size = int(self.settings.value("font_size", cfg.get("font_size", 26)))
@@ -214,6 +435,7 @@ class OverlayWindow(QWidget):
                 lb.setWordWrap(True)
                 lb.setAlignment(Qt.AlignHCenter)
                 lb.setTextFormat(Qt.PlainText)
+                lb.setAttribute(Qt.WA_TransparentForMouseEvents)   # 拖曳、拉寬度交給視窗
                 self.layout_.addWidget(lb)
             self.labels.append((s, t))
         self.scroll_label = QLabel("")
@@ -221,6 +443,8 @@ class OverlayWindow(QWidget):
         self.scroll_label.setStyleSheet("color:#f0c060;")
         self.scroll_label.setAlignment(Qt.AlignHCenter)
         self.scroll_label.setVisible(False)
+        for lb in (self.scroll_label, self.status_label):
+            lb.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.layout_.addWidget(self.scroll_label)
         self.layout_.addWidget(self.status_label)
 
@@ -245,7 +469,10 @@ class OverlayWindow(QWidget):
         self.flagged: set[int] = set()
         self._selector = None
         self._flash = None
+        self.minimized = False                 # 工具列「—」縮小成小圓鈕（不記住，下次開啟照常顯示）
+        self.bubble: MiniBubble | None = None
         self._setup_tray()
+        self._setup_bar()
         self._restore_position()
         self._render()
 
@@ -289,6 +516,11 @@ class OverlayWindow(QWidget):
             QDesktopServices.openUrl(QUrl(self.update_url))
 
     def should_show(self) -> bool:
+        if self.minimized:   # 縮小成小圓鈕了
+            return False
+        h = self.history_win
+        if h is not None and h.isVisible() and h.hide_overlay:   # 開著字幕紀錄：先藏起來，關掉再出現
+            return False
         return should_show(self.visibility, self.listening, self.idle)
 
     def _on_listening(self, on: bool) -> None:
@@ -322,6 +554,10 @@ class OverlayWindow(QWidget):
         self._update_visible()
 
     def _apply_visibility_mode(self, mode: str) -> None:
+        if self.minimized:   # 從系統匣或擴充功能改了顯示方式：取消縮小，照新的方式
+            self.minimized = False
+            if self.bubble is not None:
+                self.bubble.hide()
         self.visibility = mode
         self.settings.setValue("visibility", mode)
         if mode in self.vis_actions:
@@ -398,21 +634,193 @@ class OverlayWindow(QWidget):
         self._fade.setEndValue(value)
         self._fade.start()
 
-    def _hover_hold(self) -> None:
-        """正在用滾輪、拖曳：先恢復清楚，停下 1.5 秒後再變淡。"""
+    def _hover_hold(self, ms: int = 1500) -> None:
+        """正在用滾輪、拖曳、移動滑鼠：先恢復清楚，停下一陣子後再變淡。"""
         self._fade_to(1.0)
         if self.hover_opacity < 1 and self.underMouse():
-            self._hover_timer.start(1500)
+            self._hover_timer.start(ms)
+
+    def _hover_fade(self) -> None:
+        # 滑鼠在工具列上、選單開著、正在拖曳或拉寬度時不變淡（要看清楚按鈕）
+        if (QApplication.activePopupWidget() is not None or self._in_bar()
+                or self._drag is not None or self._resize_edge is not None):
+            return
+        self._fade_to(self.hover_opacity)
+
+    def _in_bar(self) -> bool:
+        return self.bar.shown and 0 <= self.mapFromGlobal(QCursor.pos()).y() < BAR_H
 
     def enterEvent(self, e):
+        self._bar_timer.stop()
+        self._show_bar(True)
         if self.hover_opacity < 1 and self._drag is None:
-            self._hover_timer.start(600)
+            self._hover_timer.start(800)
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         self._hover_timer.stop()
         self._fade_to(1.0)
+        if self._resize_edge is None:
+            self.unsetCursor()
+        self._bar_timer.start(1200)
         super().leaveEvent(e)
+
+    # ---- 工具列 ----
+    def _show_bar(self, on: bool) -> None:
+        if self.bar.shown != on:
+            self.bar.set_shown(on)
+            self.update()
+
+    def _maybe_hide_bar(self) -> None:
+        if (self.underMouse() or QApplication.activePopupWidget() is not None
+                or self._drag is not None or self._resize_edge is not None):
+            self._bar_timer.start(1200)
+            return
+        self._show_bar(False)
+
+    def _setup_bar(self) -> None:
+        b = self.bar
+        b.btn_rec.clicked.connect(self.act_pause.toggle)
+        lang_menu = QMenu(self)
+        lang_menu.addActions(list(self.lang_actions.values()))
+        b.btn_lang.setMenu(lang_menu)
+        b.btn_more.setMenu(self.menu)
+        self.settings_menu = QMenu(self)
+        self.settings_menu.aboutToShow.connect(self._fill_settings_menu)
+        self._fill_settings_menu()
+        b.btn_settings.setMenu(self.settings_menu)
+        b.btn_history.clicked.connect(self.open_history)
+        close_menu = QMenu(self)
+        close_menu.addAction("隱藏字幕視窗（之後從右下角「譯」圖示打開）").triggered.connect(self._hide_window)
+        close_menu.addAction("結束程式").triggered.connect(self._quit)
+        b.btn_min.clicked.connect(self.minimize)
+        b.btn_close.setMenu(close_menu)
+        b.set_language(self.language)
+        b.set_paused(self.paused)
+        b.set_shown(False)
+        b.fit(self.width())
+
+    def _fill_settings_menu(self) -> None:
+        """工具列齒輪：字的大小、背景深淺、顯示原文等（每次打開重建，勾選才會是最新的）。"""
+        m = self.settings_menu
+        m.clear()
+        fm = m.addMenu("字的大小")
+        for label, size in FONT_SIZES:
+            a = fm.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.font_size == size)
+            a.triggered.connect(lambda _=False, x=size: self.set_font_size(x))
+        om = m.addMenu("背景深淺")
+        for label, value in OPACITIES:
+            a = om.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(abs(self.opacity - value) < 0.01)
+            a.triggered.connect(lambda _=False, x=value: self.set_opacity(x))
+        m.addSeparator()
+        for a in (self.act_source, self.act_idle, self.act_capture, self.act_through):
+            m.addAction(a)
+        m.addSeparator()
+        m.addAction("寬度恢復預設").triggered.connect(self.reset_width)
+        m.addAction("字幕視窗移回下方中間").triggered.connect(self.reset_position)
+        m.addAction("使用引導…").triggered.connect(lambda: self.on_onboarding and self.on_onboarding())
+
+    def set_opacity(self, value: float) -> None:
+        self.opacity = max(0.1, min(1.0, float(value)))
+        self.settings.setValue("opacity", self.opacity)
+        self.update()
+
+    # ---- 縮小成小圓鈕 ----
+    def minimize(self) -> None:
+        if self.minimized:
+            return
+        self.minimized = True
+        if self.bubble is None:
+            self.bubble = MiniBubble(self.restore)
+        self.bubble.paused = self.paused
+        # 小圓鈕放在字幕框右上角（工具列下面），展開時字幕框回到相對的位置
+        s = MiniBubble.SIZE
+        self.bubble.move(self.x() + self.width() - s - 8, self.y() + BAR_H)
+        self._update_visible()
+        self.bubble.show()
+
+    def restore(self) -> None:
+        if not self.minimized:
+            return
+        self.minimized = False
+        if self.bubble is not None:
+            b = self.bubble
+            self.move(b.x() + MiniBubble.SIZE + 8 - self.width(), b.y() - BAR_H)
+            self.settings.setValue("pos", self.pos())
+            b.hide()
+        self.idle = False
+        self._kick_idle()
+        self._update_visible()
+        if self.should_show():
+            self.raise_()
+
+    def _hide_window(self) -> None:
+        self._apply_visibility_mode("hidden")
+        self.tray.showMessage("Orange Live Translate",
+                              "字幕視窗已隱藏。要再打開：按右下角「譯」圖示 →「字幕視窗」→「只在聽譯時顯示」",
+                              QSystemTrayIcon.Information, 6000)
+
+    # ---- 寬度 ----
+    def _max_width(self) -> int:
+        scr = self.screen() or QApplication.primaryScreen()
+        return scr.availableGeometry().width() if scr is not None else 4000
+
+    def _initial_width(self) -> int:
+        try:
+            w = int(self.settings.value("width", self.cfg.get("width", 1100)))
+        except (TypeError, ValueError):
+            w = int(self.cfg.get("width", 1100))
+        return max(MIN_WIDTH, min(self._max_width(), w))
+
+    def set_width(self, w: int, anchor: str = "left") -> None:
+        """改寬度；anchor＝right 時右邊固定不動（從左邊緣拉）。"""
+        w = max(MIN_WIDTH, min(self._max_width(), int(w)))
+        x = self.x() + self.width() - w if anchor == "right" else self.x()
+        self.setGeometry(x, self.y(), w, self.height())
+        self.bar.fit(self.width())
+
+    def reset_width(self) -> None:
+        cx = self.x() + self.width() // 2
+        self.set_width(int(self.cfg.get("width", 1100)))
+        self.move(cx - self.width() // 2, self.y())
+        self._save_geometry()
+
+    def _save_geometry(self) -> None:
+        self.settings.setValue("width", self.width())
+        self.settings.setValue("pos", self.pos())
+
+    def _fit_height(self) -> None:
+        """高度跟著字幕行數和寬度（換行）調整，寬度不動。"""
+        lay = self.layout()
+        lay.invalidate()
+        h = self.heightForWidth(self.width()) if self.hasHeightForWidth() else -1
+        if h <= 0:
+            h = lay.totalSizeHint().height()
+        if h != self.height():
+            self.resize(self.width(), h)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.width() != self._last_w:   # 寬度變了，換行跟著變，高度要重算
+            self._last_w = self.width()
+            self.bar.fit(self.width())
+            QTimer.singleShot(0, self._fit_height)
+
+    def _edge_at(self, pos) -> str | None:
+        if self.click_through:
+            return None
+        top = 0 if self.bar.shown else BAR_H - 8
+        if pos.y() < top:
+            return None
+        if pos.x() <= EDGE:
+            return "left"
+        if pos.x() >= self.width() - EDGE:
+            return "right"
+        return None
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -540,6 +948,9 @@ class OverlayWindow(QWidget):
         if self.history_win is None:
             self.history_win = HistoryWindow()
             self.history_win.on_flag = self._flag_by_id
+            self.history_win.on_change = self._update_visible
+        elif not self.history_win.isVisible():
+            self.history_win._follow = True   # 重新打開：從最新的開始看
         self.history_win.set_items(list(self.history.values()), self.flagged)
         self.history_win.show()
         self.history_win.raise_()
@@ -594,36 +1005,66 @@ class OverlayWindow(QWidget):
             else:
                 s.setVisible(False)
                 t.setVisible(False)
-        self.adjustSize()
+        self._fit_height()
 
     # ---- 外觀 ----
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if not self.bar.shown:
+            # 工具列收起來時那一條完全透明（滑鼠點得到下面的東西），字幕不會上下跳
+            r.setTop(BAR_H - 8 + 0.5)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 12, 12)
-        p.fillPath(path, QColor(0, 0, 0, int(255 * self.opacity)))
+        path.addRoundedRect(r, 14, 14)
+        p.fillPath(path, QColor(28, 28, 31, int(255 * self.opacity)))
         if not self.click_through:
-            p.setPen(QColor(80, 140, 220, 160))
+            p.setPen(QColor(255, 255, 255, 40))
             p.drawPath(path)
 
     def sizeHint(self):
         sh = super().sizeHint()
-        sh.setWidth(int(self.cfg.get("width", 1100)))
+        sh.setWidth(self.width())
         return sh
 
     # ---- 拖曳 ----
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self._hover_timer.stop()
-            self._fade_to(1.0)
+        if e.button() != Qt.LeftButton:
+            return
+        self._hover_timer.stop()
+        self._fade_to(1.0)
+        gp = e.globalPosition().toPoint()
+        edge = self._edge_at(e.position().toPoint())
+        if edge:   # 左右邊緣：拉寬度
+            self._resize_edge = (edge, gp.x(), self.geometry())
+            return
+        self._drag = gp - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
+        gp = e.globalPosition().toPoint()
+        if self._resize_edge is not None:
+            edge, x0, g = self._resize_edge
+            dx = gp.x() - x0
+            w = max(MIN_WIDTH, min(self._max_width(), g.width() + (dx if edge == "right" else -dx)))
+            x = g.x() if edge == "right" else g.x() + g.width() - w   # 拉左邊時右邊不動
+            self.setGeometry(x, self.y(), w, self.height())
+            return
         if self._drag is not None:
-            self.move(e.globalPosition().toPoint() - self._drag)
+            self.move(gp - self._drag)
+            return
+        if self._edge_at(e.position().toPoint()):
+            self.setCursor(Qt.SizeHorCursor)
+        else:
+            self.unsetCursor()
+        if self.hover_opacity < 1:
+            self._hover_hold(800)
 
     def mouseReleaseEvent(self, e):
+        if self._resize_edge is not None:
+            self._resize_edge = None
+            self._save_geometry()
+            self._hover_hold()
+            return
         self._drag = None
         self.settings.setValue("pos", self.pos())
         self._hover_hold()
@@ -691,10 +1132,16 @@ class OverlayWindow(QWidget):
     def _restore_position(self):
         pos = self.settings.value("pos")
         if isinstance(pos, QPoint):
+            # 12-09 上方多了工具列的空間：舊版存的位置往上移，字幕留在原本的地方（只做一次）
+            if not self.settings.value("toolbar_v1") and QApplication.platformName() != "offscreen":
+                pos = QPoint(pos.x(), pos.y() - BAR_H)
+                self.settings.setValue("pos", pos)
             self.move(pos)
         else:
             screen = QApplication.primaryScreen().availableGeometry()
-            self.move(screen.center().x() - self.width() // 2, screen.bottom() - 220)
+            self.move(screen.center().x() - self.width() // 2, screen.bottom() - 220 - BAR_H)
+        if QApplication.platformName() != "offscreen":
+            self.settings.setValue("toolbar_v1", True)
 
     # ---- 系統匣 ----
     def _setup_tray(self):
@@ -730,19 +1177,9 @@ class OverlayWindow(QWidget):
             self.lang_group.addAction(a)
             lang_menu.addAction(a)
             self.lang_actions[code] = a
-        # 辨識模型（執行中切換）
-        from ..asr.streamer import ENGINES
-
-        eng_menu = self.menu.addMenu("辨識模型")
-        self.engine_group = QActionGroup(self)
+        # 辨識模型選單：12-09 使用者要求拿掉 anime-whisper（動畫腔）後只剩 Whisper，不再顯示選單
+        #（config 的 asr.engine 仍可指定其他引擎，給開發測試用）
         self.engine_actions: dict[str, QAction] = {}
-        for code in ("whisper", "anime"):
-            a = QAction(ENGINES[code], self, checkable=True)
-            a.setChecked(code == self.engine)
-            a.triggered.connect(lambda _=False, c=code: self._choose_engine(c))
-            self.engine_group.addAction(a)
-            eng_menu.addAction(a)
-            self.engine_actions[code] = a
         # 字幕視窗什麼時候顯示
         vis_menu = self.menu.addMenu("字幕視窗")
         self.vis_group = QActionGroup(self)
@@ -848,6 +1285,7 @@ class OverlayWindow(QWidget):
 
     def _sync_language(self, lang: str) -> None:
         self.language = lang
+        self.bar.set_language(lang)
         if lang in self.lang_actions:
             self.lang_actions[lang].setChecked(True)
 
@@ -861,6 +1299,10 @@ class OverlayWindow(QWidget):
 
     def _toggle_pause(self, on: bool):
         self.paused = on
+        self.bar.set_paused(on)
+        if self.bubble is not None:
+            self.bubble.paused = on
+            self.bubble.update()
         if self.on_pause:
             self.on_pause(on)
         self._on_status("已暫停" if on else "")
@@ -868,6 +1310,12 @@ class OverlayWindow(QWidget):
     def _toggle_click_through(self, on: bool):
         self.click_through = on
         self.setWindowFlag(Qt.WindowTransparentForInput, on)
+        if on:   # 穿透後點不到工具列，提醒從哪裡取消
+            self.unsetCursor()
+            self._show_bar(False)
+            self.tray.showMessage("Orange Live Translate",
+                                  "字幕視窗已鎖定（滑鼠穿透）。要取消：按右下角「譯」圖示 →「滑鼠穿透」",
+                                  QSystemTrayIcon.Information, 5000)
         if self.should_show():   # 改視窗旗標會把視窗藏起來，要重新顯示
             self.show()
         self.update()
@@ -891,7 +1339,7 @@ class OverlayWindow(QWidget):
     def reset_position(self) -> None:
         """字幕視窗移回螢幕下方中間。"""
         screen = QApplication.primaryScreen().availableGeometry()
-        self.move(screen.center().x() - self.width() // 2, screen.bottom() - 220)
+        self.move(screen.center().x() - self.width() // 2, screen.bottom() - 220 - BAR_H)
         self.settings.setValue("pos", self.pos())
 
     def _clear(self):
@@ -901,6 +1349,8 @@ class OverlayWindow(QWidget):
         self._render()
 
     def _quit(self):
+        if self.minimized:
+            self.restore()   # 存的是展開時的位置
         self.settings.setValue("pos", self.pos())
         if self.on_quit:
             self.on_quit()
