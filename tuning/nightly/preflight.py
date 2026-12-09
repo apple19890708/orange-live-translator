@@ -20,7 +20,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "logs"
-END = datetime(2026, 12, 11, 23, 59)   # 12-04 使用者決定延長一週
+# 12-09 起改成使用者呼叫才開始（不再每晚自動跑），所以沒有試跑期限。
+# 這次做到幾點：tuning/nightly/END_AT（例：2026-12-10 07:00，使用者說「做到幾點」時寫入）；
+# 沒有這個檔案、或時間已經過了 → 開始後 8 小時。收尾時刪掉 END_AT。
+RUN_HOURS = 8
+
+
+def end_time(now: datetime | None = None) -> datetime:
+    from datetime import timedelta
+
+    now = now or datetime.now()
+    f = ROOT / "tuning" / "nightly" / "END_AT"
+    try:
+        t = datetime.strptime(f.read_text(encoding="utf-8").strip(), "%Y-%m-%d %H:%M")
+        if t > now:
+            return t
+    except (OSError, ValueError):
+        pass
+    return now + timedelta(hours=RUN_HOURS)
 
 
 def pid_alive(pid: int) -> bool:
@@ -52,7 +69,8 @@ def newest_pcm_growing() -> tuple[str, bool]:
 
 def main() -> int:
     out: dict = {"時間": datetime.now().strftime("%Y-%m-%d %H:%M")}
-    out["一週期間內"] = datetime.now() <= END
+    end = end_time()
+    out["這次結束時間"] = f"{end:%Y-%m-%d %H:%M}（{end:%H:%M} 前 30 分開始收尾）"
     out["暫停開關"] = (ROOT / "tuning" / "nightly" / "PAUSE").exists()
     lock = ROOT / "tuning" / "nightly" / "LOCK"
     out["另一個對話在跑"] = lock.exists() and time.time() - lock.stat().st_mtime < 3 * 3600
@@ -94,8 +112,8 @@ def main() -> int:
 
     for k, v in out.items():
         print(f"{k}：{v}")
-    if not out["一週期間內"] or out["暫停開關"]:
-        print("→ 不在執行期間或已暫停：不要做事")
+    if out["暫停開關"]:
+        print("→ 已暫停（tuning/nightly/PAUSE）：不要做事")
         return 4
     if out["另一個對話在跑"]:
         print("→ 另一個對話正在跑夜間工作（tuning/nightly/LOCK）：不要跑評測")
