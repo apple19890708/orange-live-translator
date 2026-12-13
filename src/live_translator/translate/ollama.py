@@ -19,6 +19,8 @@ class OllamaTranslator(Translator):
         self._supports_think = True
         # 用完後模型留在顯示記憶體多久（Ollama 的 keep_alive）；RoutingTranslator 會把「次要」模型改短
         self.keep_alive = str(cfg.get("keep_alive") or "30m")
+        # 模型放在處理器、不佔顯示記憶體（小顯示卡的「次要」模型，見 RoutingTranslator.set_main）
+        self.on_cpu = False
 
     def unload(self) -> None:
         """讓 Ollama 立刻把模型移出顯示記憶體（關閉程式時呼叫）。"""
@@ -32,6 +34,11 @@ class OllamaTranslator(Translator):
         return {"temperature": float(self.cfg.get("temperature", 0.2)), "num_ctx": 4096}
 
     def chat(self, system: str, user: str, options: dict | None = None) -> str:
+        return self.chat_messages([{"role": "system", "content": system}, {"role": "user", "content": user}], options)
+
+    def chat_messages(self, messages: list[dict], options: dict | None = None) -> str:
+        """送出多輪對話（最後一則是要翻的內容），回傳模型原始輸出。"""
+        user = messages[-1]["content"]
         options = dict(options or {})
         # 固定隨機種子：同樣的輸入每次得到同樣的譯文（評分才能比較；即時字幕也比較穩定）
         options.setdefault("seed", int(self.cfg.get("seed", 42)))
@@ -39,10 +46,7 @@ class OllamaTranslator(Translator):
         options.setdefault("num_predict", min(1024, 128 + len(user)))
         body = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "stream": False,
             "keep_alive": self.keep_alive,     # 模型常駐顯示記憶體
             "options": {**self.default_options(), **options},
@@ -61,6 +65,8 @@ class OllamaTranslator(Translator):
         """送出請求。模型一直重複同一個字時，Ollama 會中止並回 500「token repeat limit reached」
         （11-26 查到：影片字幕翻到一半停住、即時字幕偶爾沒譯文都是這個）。
         這時提高重複懲罰、換一個隨機種子重試一次；其他錯誤照原樣丟出（含 Ollama 回的錯誤內容）。"""
+        if self.on_cpu:
+            body = {**body, "options": {**(body.get("options") or {}), "num_gpu": 0}}
         r = self.client.post(url, json=body)
         code = getattr(r, "status_code", 200)   # 測試用的假回應可能沒有狀態碼
         if code == 500 and "repeat limit" in r.text:

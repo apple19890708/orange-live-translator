@@ -7,6 +7,7 @@ Orange Live Translate — 本機即時日文／英文翻中字幕
 【需要】
 - Windows 10／11
 - NVIDIA 顯示卡，建議 12GB 以上顯示記憶體（平常約佔 7GB；遇到英文時短暫多約 2GB）
+  8GB 以下會自動改用較小的日文翻譯模型（平常約佔 4.5GB），翻譯品質差一些
 - 硬碟空間約 15GB（程式套件 2～3GB、翻譯模型約 6GB、辨識模型約 3GB；選裝畫面翻譯再多約 1.2GB）
 - Google Chrome
 
@@ -57,5 +58,5 @@ Orange Live Translate — 本機即時日文／英文翻中字幕
 Whisper 模型在 %USERPROFILE%\.cache\huggingface。
 
 【模型授權】
-- 日文翻譯 Sakura-GalTransl-7B（SakuraLLM）、英文翻譯 Hy-MT2（騰訊）、語音辨識 Whisper（OpenAI）
+- 日文翻譯 Sakura-GalTransl-7B、Sakura-1.5B（SakuraLLM）、英文翻譯 Hy-MT2（騰訊）、語音辨識 Whisper（OpenAI）
   皆由安裝程式從原作者的官方來源下載，各自有授權條款；Sakura 不可用於商業用途。

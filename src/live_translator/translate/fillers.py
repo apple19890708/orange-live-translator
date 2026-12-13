@@ -61,3 +61,24 @@ def strip_zh_fillers(text: str) -> str:
     out = re.sub(r"。{2,}", "。", out)   # 句尾的「嗯。」拿掉後剩下「吧。。」（I23）
     out = re.sub(r"，+$", "", out.strip())
     return out.lstrip("，、。 ").strip()
+
+
+# 直播聽譯專用的用詞（E140）：Sakura 用視覺小說訓練，會把「わし、のじゃ」口吻譯成「老夫、老朽」、先輩譯成「學姐」；
+# 五組人工字幕（56 部）從來不這樣寫，一律是「我」「前輩」。遊戲畫面翻譯不套用（角色真的可能是老爺爺、學姐）。
+_SENPAI = re.compile(r"學姐|學姊|學長")
+_LIVE_TERMS = (("老夫", "我"), ("老朽", "我"), ("咱們", "我們"),
+               ("請多多關照", "請多多指教"), ("請多關照", "請多多指教"))
+
+
+def live_wording(source: str, target: str, keep: tuple[str, ...] | list[str] = ()) -> str:
+    """直播譯文的用詞調整。keep：詞彙表指定的譯文，裡面有的詞不改。"""
+    def kept(w: str) -> bool:
+        return any(w in k for k in keep)
+
+    out = target or ""
+    for a, b in _LIVE_TERMS:
+        if a in out and not kept(a):
+            out = out.replace(a, b)
+    if "先輩" in (source or ""):
+        out = _SENPAI.sub(lambda m: m.group() if kept(m.group()) else "前輩", out)
+    return out

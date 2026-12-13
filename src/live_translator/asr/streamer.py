@@ -29,6 +29,8 @@ class WhisperEngine:
         self.current_lang = self.allowed[0] if self.language == "auto" else self.language
         # 短句（「どういうこと」「ヤッター」）常被誤判成英文，切過去後後面的短句也跟著錯（I25）：比這更短的句子不能讓語言切換
         self.switch_min_s = float(cfg.get("lang_switch_min_s", 2.5) or 0)
+        self.switch_confirm = int(cfg.get("lang_switch_confirm", 1) or 1)
+        self._pending: tuple[str | None, int] = (None, 0)
         # 提示詞（人名、活動名、專有名詞）：幫 Whisper 把「整理券」聽成整理券而不是「整理犬」
         hw = cfg.get("hotwords") or {}
         self.hotwords = {lang: " ".join(words) for lang, words in hw.items() if words}
@@ -71,6 +73,17 @@ class WhisperEngine:
         total = sum(probs.values()) or 1.0
         if best != self.current_lang and (probs[best] / total < 0.75 or audio.size < 16000 * self.switch_min_s):
             return self.current_lang
+        # 連續 N 句（夠長、夠有把握）都判成另一種語言才切換（I25，`lang_switch_confirm`，1 = 一句就切）
+        need = int(getattr(self, "switch_confirm", 1) or 1)
+        if best == self.current_lang:
+            self._pending = (None, 0)
+        elif need > 1:
+            lang, n = getattr(self, "_pending", (None, 0))
+            n = n + 1 if lang == best else 1
+            self._pending = (best, n)
+            if n < need:
+                return self.current_lang
+        self._pending = (None, 0)
         self.current_lang = best
         return best
 

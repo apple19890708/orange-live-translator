@@ -9,6 +9,7 @@ import re
 from typing import Sequence
 
 from .base import relevant_glossary
+from .hymt import _PUNCT, strayed
 from .names import keep_names, protect, restore
 from .ollama import OllamaTranslator
 from .postprocess import _THINK_RE, postprocess, to_traditional
@@ -89,3 +90,88 @@ class SakuraTranslator(OllamaTranslator):
                 result.append(t)
             return result
         return [restore(postprocess(t, self.opencc, self.glossary), u) for t, (_p, u) in zip(out_lines, prot)]
+
+
+SMALL_SYSTEM = (
+    "你是一个轻小说翻译模型，可以流畅通顺地以日本轻小说的风格将日文翻译成简体中文，"
+    "并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。"
+)
+SMALL_ASK = "将下面的日文文本翻译成中文："
+
+
+def too_short(source: str, target: str) -> bool:
+    """只翻出幾個字（「歌のライブイン台北遊びに来てくれる人は…」→「所以呢」）。標點不算；
+    不到原文三成才算太短：三成以上的重翻沒有比較好（E140）。"""
+    src, tgt = _PUNCT.sub("", source or ""), _PUNCT.sub("", target or "")
+    return len(src) >= 8 and len(tgt) < len(src) * 0.3
+
+
+def fix_latin_terms(text: str, terms: Sequence[str]) -> str:
+    """詞彙表指定的英文詞，模型寫成別的大小寫或中間多空格（GeoGuessr→「GEO Guessr」）時改回來。"""
+    for v in terms:
+        if re.fullmatch(r"[A-Za-z][A-Za-z\- ]{3,}", v or "") and v not in text:
+            pat = r"[\s\-]*".join(re.escape(c) for c in v if c.isalpha())
+            text = re.sub(rf"(?<![A-Za-z]){pat}(?![A-Za-z])", v, text, flags=re.I)
+    return text
+
+
+class SakuraSmallTranslator(SakuraTranslator):
+    """Sakura-1.5B-Qwen2.5-v1.0（8GB 以下的顯示卡用，E139）。提示詞照官方 v1.0 格式，和 GalTransl 不同：
+    沿用 GalTransl 的格式會把直播標題翻進譯文。前文用多輪對話給，只給 2 句（4 句沒有比較好）。"""
+
+    CONTEXT = 2
+
+    def default_options(self) -> dict:
+        # 官方建議 temperature 0.1、top_p 0.3、不加重複懲罰；直播的叫聲（わああ）會一直重複停不下來，所以加 1.05
+        return {"temperature": 0.1, "top_p": 0.3, "repeat_penalty": 1.05, "num_ctx": 4096}
+
+    def _messages(self, text: str, context: Sequence[tuple[str, str]]) -> list[dict]:
+        out = [{"role": "system", "content": SMALL_SYSTEM}]
+        for s, t in list(context)[-self.CONTEXT:]:
+            if s and t:
+                out += [{"role": "user", "content": SMALL_ASK + s},
+                        {"role": "assistant", "content": to_traditional(t, "t2s")}]
+        g = self._glossary_lines([text])
+        ask = (f"根据以下术语表（可以为空）：\n{g}\n将下面的日文文本根据对应关系和备注翻译成中文：" if g else SMALL_ASK)
+        return out + [{"role": "user", "content": ask + text}]
+
+    def _once(self, text: str, context: Sequence[tuple[str, str]]) -> str:
+        # 補救時原文的詞已經換成譯文（英文詞原樣），所以原文、譯文都要比對
+        terms = [v for k, v in self.glossary.items() if k and v and (k in text or v in text)]
+        text, used = protect(text.replace("\n", " "), keep_names(self.glossary))
+        raw = _THINK_RE.sub("", self.chat_messages(self._messages(text, context))).strip()
+        raw = " ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
+        out = restore(postprocess(strip_leak(raw), self.opencc, self.glossary), used)
+        return fix_latin_terms(out, terms)
+
+    def _missed_terms(self, text: str, out: str) -> dict[str, str]:
+        """原文有、譯文卻沒照詞彙表翻的詞（1.5B 不太聽術語表，例：アルバム→相簿）。"""
+        return {k: v for k, v in relevant_glossary(self.glossary, [text]).items() if v and k != v and v not in out}
+
+    def translate(self, text: str, context: Sequence[tuple[str, str]] = (), lang: str = "ja") -> str:
+        out = self._once(text, context)
+        # 和 Hy-MT2 一樣偶爾會把前文也翻進來（E138 的檢查），或只吐幾個字漏掉整句：不帶前文重翻一次
+        if context and (strayed(text, out, context) or too_short(text, out)):
+            alt = self._once(text, ())
+            if alt and not too_short(text, alt) and (not strayed(text, alt, context) or len(alt) < len(out)):
+                out = alt
+        missed = self._missed_terms(text, out)
+        if missed and out:
+            # 先把詞換成中文再翻，模型就會照抄
+            src = text
+            for k in sorted(missed, key=len, reverse=True):
+                src = src.replace(k, to_traditional(missed[k], "t2s"))
+            alt = self._once(src, context)
+            if (alt and len(self._missed_terms(text, alt)) < len(missed)
+                    and not strayed(text, alt, context) and not too_short(text, alt)):
+                return alt
+        return out
+
+    def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),
+                        lang: str = "ja") -> list[str]:
+        # 一句約 0.1 秒，逐句翻就夠快；一次多行沒有量過，行數也容易對不上
+        ctx, out = list(context), []
+        for ln in lines:
+            out.append(self.translate(ln, ctx, lang))
+            ctx.append((ln, out[-1]))
+        return out

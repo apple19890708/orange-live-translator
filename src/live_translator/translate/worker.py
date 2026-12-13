@@ -14,6 +14,7 @@ from typing import Callable
 
 from ..events import SubtitleEvent
 from .base import Translator
+from .fillers import live_wording
 from .quality import normalize_source, problems
 
 _MEANINGFUL = re.compile(r"[\w぀-ヿ一-鿿]")
@@ -120,6 +121,8 @@ class TranslationWorker:
             return
         if ev.id in self._finalized or ev.id in self._retracted:
             return
+        if lang == "ja":
+            tgt = live_wording(mt, tgt, keep)
         self.on_event(SubtitleEvent(ev.id, "partial", ev.source, tgt, ev.start, ev.end, ev.lang))
 
     def _translate(self, batch: list[SubtitleEvent]) -> list[SubtitleEvent]:
@@ -169,6 +172,8 @@ class TranslationWorker:
                     targets[i] = self.translator.translate(texts[i], ctx, batch[i].lang or "ja")
             for i in todo:
                 targets[i], clean[i] = self._repair(texts[i], targets[i], ctx, batch[i].lang or "ja")
+                if (batch[i].lang or "ja") == "ja":
+                    targets[i] = live_wording(texts[i], targets[i], self._kept(texts[i]))
         except Exception as e:
             print(f"[translate] 失敗：{e!r}")
             for i in todo:
@@ -188,6 +193,11 @@ class TranslationWorker:
                 continue
             out.append(SubtitleEvent(ev.id, "translated", ev.source, tgt, ev.start, ev.end, ev.lang))
         return out
+
+    def _kept(self, text: str) -> list[str]:
+        """這句用到的詞彙表譯文。"""
+        g = getattr(self.translator, "glossary", None) or {}
+        return [v for k, v in g.items() if k and v and k in text]
 
     def _remember(self, mt: str, tgt: str) -> None:
         if not self.memory_size:

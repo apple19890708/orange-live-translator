@@ -87,6 +87,48 @@ def title_hw_for(cfg):
     return TitleHotwords(load_members(cfg.translate.get("auto_glossary")))
 
 
+ASR_CACHE = HERE.parent / "cache" / "asr_finals"
+
+
+def asr_cache_key(cfg, vid: str, pcm: Path, engine, corrections, added) -> str:
+    """辨識結果快取的鍵：影片、辨識設定、提示詞、修正清單、辨識相關程式碼，任何一項變了就重算。"""
+    import hashlib
+
+    h = hashlib.sha256()
+    st = pcm.stat()
+    code = sorted((HERE.parent / "src" / "live_translator" / "asr").glob("*.py")) + [HERE / "run_cases.py"]
+    for part in (vid, st.st_size, st.st_mtime_ns, json.dumps(dict(cfg.asr), sort_keys=True, default=str),
+                 repr(sorted(getattr(engine, "hotwords", {}).items()) if isinstance(getattr(engine, "hotwords", None), dict)
+                      else getattr(engine, "hotwords", None)),
+                 repr(corrections), repr(list(added))):
+        h.update(str(part).encode("utf-8"))
+    for f in code:
+        h.update(f.read_bytes())
+    return f"{vid}-{h.hexdigest()[:16]}"
+
+
+def load_cached_finals(key: str):
+    import pickle
+
+    f = ASR_CACHE / f"{key}.pkl"
+    if not f.exists():
+        return None
+    try:
+        return pickle.loads(f.read_bytes())
+    except Exception:  # noqa: BLE001 — 壞掉的快取就重算
+        return None
+
+
+def save_cached_finals(key: str, finals) -> None:
+    import pickle
+
+    from live_translator.housekeeping import prune
+
+    ASR_CACHE.mkdir(parents=True, exist_ok=True)
+    (ASR_CACHE / f"{key}.pkl").write_bytes(pickle.dumps(finals))
+    prune(ASR_CACHE, "*.pkl", keep=300)  # 每部約數十 KB；只留最新 300 份
+
+
 def set_value(cfg: dict, dotted: str, value: str) -> None:
     keys = dotted.split(".")
     d = cfg
@@ -107,6 +149,8 @@ def main() -> None:
     ap.add_argument("--set", action="append", default=[], help="例：translate.models.ja=qwen3:8b")
     ap.add_argument("--note", default="")
     ap.add_argument("--zh-ocr", action="store_true", help="另外加跑中文剪輯 OCR 組（zh_ocr）")
+    ap.add_argument("--asr-cache", action="store_true",
+                    help="辨識結果存進 cache/asr_finals/ 重複使用（只改翻譯的實驗用；辨識設定、詞彙表、辨識程式一變就重算）")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -144,10 +188,18 @@ def main() -> None:
         vid = p.name.split(".")[0]
         refs = json.loads(p.read_text(encoding="utf-8"))
         audio = load_audio(str(p.with_name(f"{vid}.pcm")))
+        added = []
         if thw is not None:
             added = thw.apply(engine, bench_title(p.with_name(f"{vid}.pcm")))
             print(f"{vid} 標題提示詞：{' '.join(added) or '（無）'}", flush=True)
-        finals = recognize(audio, cfg, engine, corrections)
+        ckey = asr_cache_key(cfg, vid, p.with_name(f"{vid}.pcm"), engine, corrections, added) if args.asr_cache else None
+        finals = load_cached_finals(ckey) if ckey else None
+        if finals is None:
+            finals = recognize(audio, cfg, engine, corrections)
+            if ckey:
+                save_cached_finals(ckey, finals)
+        else:
+            print(f"{vid} 使用辨識快取", flush=True)
         # 原始直播標題（模擬分頁標題；只有 translate.title_context 開啟時才會用到，B2）
         translator.set_topic(TITLES.get(vid, ""))
         # 只比較人工字幕有涵蓋的時段（影片裡唱歌、沒上字幕的段落不算）

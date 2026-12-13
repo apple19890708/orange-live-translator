@@ -38,3 +38,4 @@ models/
 tuning/benchmark/**/*.json3
 # 夜間任務的還原快照（只在本機用來退回；資料夾上限見 RUNBOOK）
 tuning/nightly/patches/*.patch
+tuning/nightly/patches/*.py.txt

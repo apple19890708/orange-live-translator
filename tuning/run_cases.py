@@ -105,6 +105,16 @@ def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent
 LOOKAHEAD_STATS = {"tried": 0, "changed": 0, "bad": 0}
 
 
+def trim_log(cfg) -> None:
+    """評測每翻完一段就檢查 Ollama 自己的紀錄檔，超過 log.trim_ollama_log_mb 就清空。
+    程式本身只在啟動時清，連續跑評測幾天沒開程式時長到 55GB（12-13）。"""
+    from live_translator.translate.ollama import trim_ollama_log
+
+    freed = trim_ollama_log(float((cfg.get("log", {}) or {}).get("trim_ollama_log_mb", 500) or 0))
+    if freed:
+        print(f"[清理] 清掉 Ollama 紀錄檔 {freed / 1024 / 1024:.0f}MB", flush=True)
+
+
 def translate(finals: list[SubtitleEvent], translator, cfg) -> list[tuple[SubtitleEvent, str]]:
     w = TranslationWorker(translator, lambda e: None, int(cfg.translate.get("context_sentences", 4)),
                          memory_size=int(cfg.translate.get("memory_size", 0)))
@@ -142,6 +152,7 @@ def translate(finals: list[SubtitleEvent], translator, cfg) -> list[tuple[Subtit
         else:
             out.append((ev, ""))  # 整句都是口頭禪，不翻
             prev = None
+    trim_log(cfg)
     return out
 
 

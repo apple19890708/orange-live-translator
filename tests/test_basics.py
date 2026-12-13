@@ -178,6 +178,9 @@ def test_mixed_english_routes_to_general_model():
                            "models": {"ja": "hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS"}}, {})
     assert isinstance(tr.pick("ja", "今日はありがとう"), SakuraTranslator)
     assert tr.pick("ja", "ちょっと待って、what is this?").model == "qwen3:8b"
+    # 只夾一兩個英文單字：Sakura 翻得比較好（E142）
+    assert isinstance(tr.pick("ja", "Vtuberさんを知ったきっかけは?"), SakuraTranslator)
+    assert isinstance(tr.pick("ja", "The Worldって書いてんのかな?"), SakuraTranslator)
 
 
 def test_mid_sentence_fillers_and_tw_fixes():
@@ -384,6 +387,16 @@ def test_zhi_conversion_fix():
     assert fix_tw_terms("那隻要知道名字就好") == "那只要知道名字就好"
     assert fix_tw_terms("這隻是我的貓") == "這隻是我的貓"
     assert fix_tw_terms("質量真不錯") == "品質真不錯"
+
+
+def test_tw_fix_type_and_after():
+    """E135：s2twp 的「型別」「10天后」「電影后」；「歌唱天后」不動。"""
+    from live_translator.translate.postprocess import postprocess
+
+    assert postprocess("这种类型的服装", "s2twp", {}) == "這種類型的服裝"
+    assert postprocess("10天后考试", "s2twp", {}) == "10天後考試"
+    assert postprocess("看完电影后再说", "s2twp", {}) == "看完電影後再說"
+    assert "天后" in postprocess("她是歌唱天后", "s2twp", {})
 
 
 def test_tw_fix_dalouandou():
@@ -676,6 +689,132 @@ def test_hymt_prompt_follows_official_format():
     assert p.endswith("将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nアルバムの方も")
     p = t._prompt("ありがとう", [("前の文", "前一句")])
     assert "【背景信息】\n前の文" in p and p.endswith("【待翻译文本】\nありがとう")
+
+
+def test_hymt_ja_options_only_affect_japanese():
+    """Hy-MT2 日文專用選項（給 8GB 顯示卡的設定）：標題背景、前文句數、人名佔位；英文不受影響。"""
+    from live_translator.translate import build_translator
+
+    cfg = {"provider": "ollama", "model": "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0", "opencc": "s2twp",
+           "hymt_ja_title": True, "hymt_ja_context": 1, "hymt_ja_names": True}
+    t = build_translator(cfg, {"ウタノ": "ウタノ"})
+    t.set_topic("【雑談】台湾旅行の話")
+    ctx = [("一つ目", "一"), ("二つ目", "二")]
+    p = t._prompt("こんにちは", ctx, "ja")
+    assert "（直播标题：" in p and "台湾旅行" in p
+    assert "二つ目" in p and "一つ目" not in p
+    pe = t._prompt("hello", ctx, "en")
+    assert "直播标题" not in pe and "一つ目" in pe
+    from live_translator.translate.names import keep_names
+
+    ph = keep_names(t.glossary)[0][1]
+    sent = []
+    t.chat = lambda system, user: sent.append(user) or f"我是{ph}"
+    out = t.translate("ウタノはね", [], "ja")
+    assert "ウタノは" not in sent[-1] and ph in sent[-1]  # 送出去的已換成佔位
+    assert "ウタノ" in out and ph not in out  # 譯文換回原名
+
+
+def test_hymt_ja_guard_retries_without_context():
+    """E138：Hy-MT2 翻日文時把前文也翻進來，就不帶前文重翻；英文、正常譯文、關閉時不動。"""
+    from live_translator.translate.hymt import HyMTTranslator, strayed
+
+    ctx = [("バスも1時間に1本だから、自転車で行くのがしんどくて。", "公車每小時只有一班，騎腳踏車去車站真是很麻煩。")]
+    src = "近所にお地蔵さんがいっぱいいるし、神社もあるぐらいの田舎。"
+    bad = "公車每小時只有一班，騎腳踏車去車站真是很麻煩。是鄉下。"
+    good = "附近有很多地藏菩薩，也有神社，就是這樣的鄉下。"
+    assert strayed(src, bad, ctx) and not strayed(src, good, ctx)
+    assert strayed("いってよし!", "開始吧！還剩200了！可以開始了！現在就出發吧！", ctx)
+
+    cfg = {"provider": "ollama", "model": "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0", "opencc": "s2twp"}
+
+    def run(first, lang="ja", **extra):
+        t = HyMTTranslator({**cfg, **extra}, {})
+        calls = []
+
+        def chat(system, user, options=None):
+            calls.append(user)
+            return first if len(calls) == 1 else good
+
+        t.chat = chat
+        return t.translate(src, ctx, lang), calls
+
+    out, calls = run(bad)
+    assert out == good and len(calls) == 2
+    assert "背景信息" in calls[0] and "背景信息" not in calls[1]
+    assert len(run(good)[1]) == 1
+    assert len(run(bad, lang="en")[1]) == 1
+    assert len(run(bad, hymt_ja_guard=False)[1]) == 1
+
+
+def test_ja_model_auto_picks_by_vram(monkeypatch):
+    """models.ja: auto：8GB（含）以下用 Sakura-1.5B，其他（和查不到顯示卡）用 7B；自己指定的不動（E139）。"""
+    from live_translator import gpu
+    from live_translator.config import resolve_ja_model
+
+    auto = {"small_gpu_gb": 8, "small": "S", "large": "L"}
+    for mb, want in [(8188, "S"), (6144, "S"), (10240, "L"), (16303, "L"), (0, "L")]:
+        monkeypatch.setattr(gpu, "total_vram_mb", lambda mb=mb: mb)
+        t = {"models": {"ja": "auto"}, "ja_auto": auto}
+        resolve_ja_model(t)
+        assert t["models"]["ja"] == want, mb
+    t = {"models": {"ja": "my-model"}, "ja_auto": auto}
+    resolve_ja_model(t)
+    assert t["models"]["ja"] == "my-model"
+
+
+def test_sakura_small_uses_official_prompt_and_guard(monkeypatch):
+    """Sakura-1.5B：官方 v1.0 提示詞、前文用多輪對話（最多 2 句）；翻到前文就不帶前文重翻。"""
+    from live_translator.translate.base import build_translator
+    from live_translator.translate.sakura import SakuraSmallTranslator
+
+    tr = build_translator({"provider": "ollama", "model": "sakura-1.5b-qwen2.5-v1.0:q8", "opencc": "s2twp"},
+                          {"アルバム": "專輯"})
+    assert isinstance(tr, SakuraSmallTranslator)
+    ctx = [("一", "壹"), ("二", "贰"), ("今日は新しいゲームをやります", "今天要玩新的游戏喔大家一起来看")]
+    m = tr._messages("アルバム出ます", ctx)
+    assert [x["role"] for x in m] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert "アルバム->专辑" in m[-1]["content"] and m[-1]["content"].endswith("アルバム出ます")
+    assert "术语表" not in tr._messages("はい", ())[-1]["content"]
+    calls = []
+
+    def fake(messages, options=None):
+        calls.append(len(messages))
+        return "今天要玩新的游戏喔大家一起来看，对啊" if len(messages) > 2 else "对啊"
+
+    monkeypatch.setattr(tr, "chat_messages", fake)
+    assert tr.translate("そうだね", ctx) == "對啊"
+    assert calls == [6, 2]
+    assert tr.translate_batch(["そうだね", "うん"]) == ["對啊", "對啊"]
+
+    # 長句只翻出幾個字 → 不帶前文重翻；沒照詞彙表翻 → 先把詞換成中文再翻
+    long_src = "歌のライブに遊びに来てくれる人は、よろしくお願いします"
+    monkeypatch.setattr(tr, "chat_messages", lambda m, options=None: "所以呢" if len(m) > 2 else "来看演唱会的人请多关照")
+    assert tr.translate(long_src, ctx) == "來看演唱會的人請多關照"
+    monkeypatch.setattr(tr, "chat_messages", lambda m, options=None: "没有专辑" if "专辑は" in m[-1]["content"] else "没有相簿")
+    assert tr.translate("アルバムはない") == "沒有專輯"
+
+
+def test_small_model_prepare_cleans_up(tmp_path, monkeypatch):
+    """準備 1.5B：檔案核對不符就刪掉並回報失敗；沒有壓縮工具時不下載。"""
+    import huggingface_hub
+
+    from live_translator import small_model as sm
+
+    work = tmp_path / "w"
+    monkeypatch.setattr(sm, "find_ollama", lambda: None)
+    assert sm.prepare(work) is False and not work.exists()
+
+    def download(_repo, name, local_dir):
+        f = local_dir / name
+        f.write_bytes(b"bad")
+        return str(f)
+
+    monkeypatch.setattr(sm, "find_ollama", lambda: tmp_path / "ollama.exe")
+    monkeypatch.setattr(sm, "find_quantizer", lambda _o: tmp_path / "q.exe")
+    monkeypatch.setattr(sm.shutil, "disk_usage", lambda _p: type("D", (), {"free": 10**12})())
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    assert sm.prepare(work) is False and not work.exists()
 
 
 def test_hymt_small_uses_raw_prompt():
@@ -2046,6 +2185,68 @@ def test_router_keep_alive_other():
     assert (r2.by_lang["ja"].keep_alive, r2.default.keep_alive) == ("1h", "2m")
 
 
+def test_other_model_on_cpu_for_small_gpu(monkeypatch):
+    """8GB（含）以下：次要的翻譯模型放處理器（num_gpu 0），主要的放顯示卡；手動選英文時對調並先移出（E146）。"""
+    from live_translator import gpu
+    from live_translator.config import resolve_other_on_cpu
+    from live_translator.translate.base import build_translator
+
+    auto = {"small_gpu_gb": 8}
+    for mb, want in [(8188, True), (6144, True), (10240, False), (16303, False), (0, False)]:
+        monkeypatch.setattr(gpu, "total_vram_mb", lambda mb=mb: mb)
+        t = {"other_on_cpu": "auto", "ja_auto": auto}
+        resolve_other_on_cpu(t)
+        assert t["other_on_cpu"] is want, mb
+    t = {"other_on_cpu": False, "ja_auto": auto}
+    resolve_other_on_cpu(t)
+    assert t["other_on_cpu"] is False
+
+    sent = []
+
+    class Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"message": {"content": "好"}, "response": "好"}
+
+    class Client:
+        def post(self, url, json=None, timeout=None):
+            sent.append(json)
+            return Resp()
+
+    def make(flag):
+        r = build_translator({"model": "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0", "other_on_cpu": flag,
+                              "models": {"ja": "sakura-1.5b-qwen2.5-v1.0:q8"}}, {})
+        r.by_lang["ja"].client = r.default.client = Client()
+        return r
+
+    def gpu_layers(r):
+        sent.clear()
+        r.by_lang["ja"].chat("s", "u")
+        r.default.chat("s", "u")
+        return [b["options"].get("num_gpu") for b in sent]
+
+    r = make(True)
+    assert gpu_layers(r) == [None, 0]
+    sent.clear()
+    r.set_main("en")
+    assert len(sent) == 2 and all(b["keep_alive"] == 0 for b in sent)   # 兩個都先移出
+    assert gpu_layers(r) == [0, None]
+    r.set_main("ja")
+    assert gpu_layers(r) == [None, 0]
+    r = make(False)
+    assert gpu_layers(r) == [None, None]
+    sent.clear()
+    r.set_main("en")
+    assert sent == []
+
+    # 日文和英文用同一個模型（舊的 8GB 設定檔）：只有一個模型，留在顯示卡
+    hy = "hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0"
+    r = build_translator({"model": hy, "other_on_cpu": True, "models": {"ja": hy}}, {})
+    assert not r.default.on_cpu and not r.by_lang["ja"].on_cpu
+
+
 def test_flags_record_and_clip(tmp_path):
     """「這句怪怪的」：同一句只記一次；舊錄音刪掉前把標記段落（前後 15 秒）剪下來，數量有上限。"""
     import json
@@ -2196,6 +2397,31 @@ def test_short_utterance_cannot_switch_language():
     assert eng.detect(np.zeros(16000 * 3, np.float32)) == "en"
     eng.current_lang, eng.switch_min_s = "ja", 0.0
     assert eng.detect(np.zeros(16000 * 2, np.float32)) == "en"   # 0 = 舊行為
+
+
+def test_language_switch_needs_consecutive_utterances():
+    """lang_switch_confirm=2：連續兩句判成英文才切；中間夾一句日文就重新計算（I25）。"""
+    import numpy as np
+
+    from live_translator.asr.streamer import WhisperEngine
+
+    answers = []
+
+    class FakeModel:
+        def detect_language(self, audio):
+            lang = answers.pop(0)
+            other = "ja" if lang == "en" else "en"
+            return lang, 0.9, [(lang, 0.9), (other, 0.1)]
+
+    eng = object.__new__(WhisperEngine)
+    eng.language, eng.allowed, eng.current_lang, eng.model = "auto", ["ja", "en"], "ja", FakeModel()
+    eng.switch_min_s, eng.switch_confirm = 0.0, 2
+    a = np.zeros(16000 * 3, np.float32)
+    answers[:] = ["en", "ja", "en", "en", "en"]
+    assert [eng.detect(a) for _ in range(5)] == ["ja", "ja", "ja", "en", "en"]
+    eng.switch_confirm = 1
+    answers[:] = ["ja"]
+    assert eng.detect(a) == "ja"   # 1 = 舊行為，一句就切
 
 
 def test_refine_translate_lookahead():
@@ -2673,3 +2899,36 @@ def test_overlay_minimize_to_bubble(monkeypatch, tmp_path):
     w._apply_visibility_mode("auto")            # 系統匣改顯示方式：取消縮小
     assert not w.minimized and not w.bubble.isVisible()
     w.hide()
+
+
+def test_live_wording_and_tw_terms():
+    """E140：直播譯文不用「老夫、學姐」；對岸用語修正；英文詞寫法不同時改回詞彙表的寫法。"""
+    from live_translator.translate.fillers import live_wording
+    from live_translator.translate.postprocess import fix_tw_terms
+    from live_translator.translate.sakura import fix_latin_terms, too_short
+
+    assert live_wording("わしもじゃ", "老夫也是") == "我也是"
+    assert live_wording("先輩だ", "是學姐") == "是前輩"
+    assert live_wording("お姉さんだ", "是學姐") == "是學姐"            # 原文沒有「先輩」就不動
+    assert live_wording("先輩だ", "是學姐", ["學姐"]) == "是學姐"      # 詞彙表指定的譯文不動
+    assert fix_tw_terms("贊喔，這篇報道由贊助商提供咯。") == "讚喔，這篇報導由贊助商提供囉。"
+    assert fix_tw_terms("咯咯笑，贊成") == "咯咯笑，贊成"
+    assert fix_latin_terms("玩GEO Guessr吧", ["GeoGuessr"]) == "玩GeoGuessr吧"
+    assert fix_latin_terms("是菈米", ["菈米"]) == "是菈米"
+    assert too_short("そうに決まってるじゃん!", "對！") and not too_short("はい!", "好")
+
+
+def test_eval_tools_trim_ollama_log(monkeypatch):
+    """評測工具翻完一段也要套用 Ollama 紀錄檔上限（12-13：程式沒開、只跑評測時長到 55GB）。"""
+    import sys
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tuning"))
+    import live_translator.translate.ollama as ol
+    import run_cases
+
+    got = []
+    monkeypatch.setattr(ol, "trim_ollama_log", lambda mb: got.append(mb) or 0)
+    run_cases.trim_log({"log": {"trim_ollama_log_mb": 123}})
+    run_cases.trim_log({})
+    assert got == [123.0, 500.0]

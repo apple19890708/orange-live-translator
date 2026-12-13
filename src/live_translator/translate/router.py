@@ -1,7 +1,8 @@
-"""依原文選翻譯模型：純日文用 Sakura；夾雜英文或純英文用 translate.model（預設 Hy-MT2-1.8B）。
+"""依原文選翻譯模型：日文用 Sakura；夾著一段英文或純英文用 translate.model（預設 Hy-MT2-1.8B）。
 
-Sakura 是日翻中專用模型，遇到英文會原封不動留著（例：「what is this?」不翻），
-所以只要句子裡有真正的英文單字，就改交給通用模型。
+Sakura 是日翻中專用模型，遇到整段英文會原封不動留著（例：「what is this?」不翻），
+所以句子裡有連續三個以上英文單字時，改交給通用模型。
+只夾一兩個英文單字（VTuber、Amazon、Twitter）的日文句子，Sakura 翻得比較好（E142）。
 """
 from __future__ import annotations
 
@@ -17,6 +18,14 @@ def has_english(text: str) -> bool:
     """有英文單字（不算 CD、MV、VIP 這種全大寫縮寫，也不算 cm、kg 這種單位）。"""
     words = [w for w in _LATIN_WORD.findall(text) if not (w.isupper() and len(w) <= 4)]
     return sum(len(w) for w in words) >= 4
+
+
+_LATIN_PHRASE = re.compile(r"[A-Za-z][A-Za-z']*(?:[ ,]+[A-Za-z][A-Za-z']*){2,}")
+
+
+def has_english_phrase(text: str) -> bool:
+    """有一段英文（連續三個以上單字），不是只夾一兩個英文單字。"""
+    return any(has_english(m) for m in _LATIN_PHRASE.findall(text))
 
 
 def text_lang(text: str, asr_lang: str) -> str:
@@ -36,21 +45,30 @@ class RoutingTranslator(Translator):
         super().__init__(cfg, glossary)
         self.by_lang = by_lang
         self.default = default
+        self._ready = False      # 建立時模型都還沒載入，不用移出
         self.set_main(str(cfg.get("warmup_lang", "ja")))
+        self._ready = True
 
     def _all(self) -> list[Translator]:
         return list({id(t): t for t in [self.default, *self.by_lang.values()]}.values())
 
     def set_main(self, lang: str) -> None:
         """主要語言的模型用完留 translate.keep_alive（預設 30 分）；其他模型只留 translate.keep_alive_other（預設 5 分）。
-        日文直播偶爾夾一句英文就叫 Hy-MT2，以前它會白佔 2.3GB 半小時（E130）。"""
+        日文直播偶爾夾一句英文就叫 Hy-MT2，以前它會白佔 2.3GB 半小時（E130）。
+        小顯示卡（translate.other_on_cpu）時，其他模型放在處理器翻，不佔顯示記憶體（E146）。"""
         main = self.by_lang.get(lang, self.default)
         long_ = str(self.cfg.get("keep_alive") or "30m")
         short = str(self.cfg.get("keep_alive_other") or "5m")
         for t in self._all():
-            if hasattr(t, "keep_alive"):
-                same = getattr(t, "model", None) == getattr(main, "model", None)
-                t.keep_alive = long_ if same else short
+            if not hasattr(t, "keep_alive"):
+                continue
+            same = getattr(t, "model", None) == getattr(main, "model", None)
+            t.keep_alive = long_ if same else short
+            on_cpu = self.cfg.get("other_on_cpu") is True and not same
+            if on_cpu != getattr(t, "on_cpu", False):
+                t.on_cpu = on_cpu
+                if self._ready:
+                    t.unload()     # 先移出，下次才會載入到新的位置（否則 Ollama 沿用原本的位置）
 
     def set_topic(self, title: str) -> None:
         super().set_topic(title)
@@ -58,7 +76,7 @@ class RoutingTranslator(Translator):
             t.set_topic(title)
 
     def pick(self, lang: str, text: str = "") -> Translator:
-        if text and has_english(text):
+        if text and has_english_phrase(text):
             return self.default
         return self.by_lang.get(lang, self.default)
 
@@ -89,7 +107,7 @@ class RoutingTranslator(Translator):
 
     def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),
                         lang: str = "ja") -> list[str]:
-        # 同一批裡，純日文交給 Sakura、夾英文的交給通用模型，最後依原順序合併
+        # 同一批裡，日文交給 Sakura、夾著一段英文的交給通用模型，最後依原順序合併
         groups: dict[int, list[int]] = {}
         picked: dict[int, Translator] = {}
         for i, ln in enumerate(lines):

@@ -31,13 +31,39 @@ class Config(dict):
         return Config(v) if isinstance(v, dict) else v
 
 
+def resolve_ja_model(translate: dict) -> None:
+    """translate.models.ja: auto → 依顯示記憶體換成實際的模型名稱（ja_auto）。查不到顯示卡就用大模型。"""
+    models = translate.get("models") or {}
+    if models.get("ja") != "auto":
+        return
+    from .gpu import total_vram_mb
+
+    auto = translate["ja_auto"]
+    mb = total_vram_mb()
+    # 8GB 的卡回報約 8151～8188MB；多留 512MB 當誤差
+    small = 0 < mb <= float(auto["small_gpu_gb"]) * 1024 + 512
+    models["ja"] = auto["small"] if small else auto["large"]
+
+
+def resolve_other_on_cpu(translate: dict) -> None:
+    """translate.other_on_cpu: auto → 顯示卡在 ja_auto.small_gpu_gb（含）以下就打開。查不到顯示卡就不開。"""
+    if translate.get("other_on_cpu") != "auto":
+        return
+    from .gpu import total_vram_mb
+
+    translate["other_on_cpu"] = 0 < total_vram_mb() <= float(translate["ja_auto"]["small_gpu_gb"]) * 1024 + 512
+
+
 def load_config(path: str | Path | None = None) -> Config:
     defaults = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
     user_path = Path(path) if path else ROOT / "config.yaml"
     user = {}
     if user_path.exists():
         user = yaml.safe_load(user_path.read_text(encoding="utf-8")) or {}
-    return Config(_merge(defaults, user))
+    cfg = _merge(defaults, user)
+    resolve_ja_model(cfg["translate"])
+    resolve_other_on_cpu(cfg["translate"])
+    return Config(cfg)
 
 
 def _glossary_file(path: str | Path | None) -> Path | None:

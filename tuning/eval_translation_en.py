@@ -48,6 +48,9 @@ def main() -> None:
         sc = chrf("".join(outs), "".join(x["zh"] for x in pairs))
         scores.append(sc)
         print(f"{p.name.split('.')[0]} chrF {sc:.1f}　例：{pairs[10]['en']} → {outs[10]}", flush=True)
+    from run_cases import trim_log
+
+    trim_log(cfg)
     print(f"[{args.set or '目前設定'}] 英文平均 chrF {sum(scores) / len(scores):.1f}；每句 {(time.time() - t0) / n:.2f} 秒")
     translator.unload()
 

@@ -27,7 +27,8 @@ if ($smi) {
     $gpu = (& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
     Ok "找到：$gpu"
     $mem = [int](($gpu -split ',')[1] -replace '[^0-9]', '')
-    if ($mem -and $mem -lt 10000) { Warn '顯示記憶體少於 10GB：日英都用時可能不夠，會比較慢。' }
+    if ($mem -and $mem -le 8704) { Warn '顯示記憶體 8GB 以下：日文會改用較小的翻譯模型 Sakura-1.5B，翻譯品質比大模型差一些。' }
+    elseif ($mem -and $mem -lt 10000) { Warn '顯示記憶體少於 10GB：日英都用時可能不夠，會比較慢。' }
 } else {
     Warn '找不到 NVIDIA 顯示卡或驅動程式。本程式需要 NVIDIA 顯示卡（建議 12GB 以上顯示記憶體）。'
     if (-not $Check -and -not $Update -and -not (AskYes '仍要繼續安裝嗎？')) { exit 1 }
@@ -154,7 +155,9 @@ if ($Ollama) {
 Step '下載模型'
 $models = @()
 if (Test-Path $VenvPy) {
-    $models = & $VenvPy -c "import yaml; t = yaml.safe_load(open('config.example.yaml', encoding='utf-8'))['translate']; print('\n'.join(dict.fromkeys([t['model'], *t.get('models', {}).values()])))"
+    # 日文模型依顯示記憶體挑：8GB（含）以下 Sakura-1.5B，其他 Sakura-7B（config.example.yaml 的 translate.ja_auto）
+    $models = & $VenvPy -m live_translator.small_model --list
+    if ($LASTEXITCODE -ne 0) { if ($Check) { $models = @(); Warn '程式環境不完整，查不到需要的翻譯模型。' } else { Fail '讀取模型清單失敗，請再執行一次。' } }
 }
 $have = ''
 if ($Ollama -and (Test-OllamaUp)) { $have = (& $Ollama list) -join "`n" }
@@ -162,6 +165,13 @@ foreach ($m in $models) {
     if (-not $m) { continue }
     if ($have -match [regex]::Escape($m)) { Ok "翻譯模型已存在：$m"; continue }
     if ($Check -or $SkipModels) { Warn "尚未下載翻譯模型：$m"; continue }
+    if ($m -like 'sakura-1.5b*') {
+        Write-Host '   準備小顯示卡用的日文模型 Sakura-1.5B（下載約 3.6GB，壓縮後佔約 1.9GB）…'
+        & $VenvPy -m live_translator.small_model
+        # 沒準備好也能用：日文會先改用 Hy-MT2 翻，所以不中斷安裝
+        if ($LASTEXITCODE -eq 0) { Ok "完成：$m" } else { Warn '日文模型沒有準備好，日文會先用 Hy-MT2 翻。之後再執行一次「安裝.bat」就會重試。' }
+        continue
+    }
     Write-Host "   下載翻譯模型 $m（日文 Sakura 約 4.3GB、英文 Hy-MT2 約 1.9GB）…"
     & $Ollama pull $m
     if ($LASTEXITCODE -ne 0) { Fail "下載 $m 失敗，請確認網路後再執行一次。" }

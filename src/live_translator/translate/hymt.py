@@ -8,9 +8,11 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Sequence
 
 from .base import relevant_glossary
+from .names import keep_names, protect, restore
 from .ollama import OllamaTranslator
 from .postprocess import _THINK_RE, postprocess, to_traditional
 
@@ -23,28 +25,70 @@ RAW_ASSISTANT = "<｜hy_Assistant｜>"
 RAW_STOPS = ("<｜hy_place▁holder▁no▁2｜>", "<｜hy_EOT｜>", "<｜hy_end▁of▁sentence｜>")
 
 
+_PUNCT = re.compile(r"[\s，。！？、…～!?,.“”「」]")
+
+
+def _common_len(a: str, b: str) -> int:
+    """兩段文字最長的相同連續片段有幾個字。"""
+    best, prev = 0, [0] * (len(b) + 1)
+    for x in a:
+        cur = [0] * (len(b) + 1)
+        for j, y in enumerate(b):
+            if x == y:
+                cur[j + 1] = prev[j] + 1
+                best = max(best, cur[j + 1])
+        prev = cur
+    return best
+
+
+def strayed(source: str, target: str, context: Sequence[tuple[str, str]]) -> bool:
+    """日文原文：譯文翻到前文去了（E138）。中文譯文通常比日文原文短，比原文長很多、
+    或抄了某句前文譯文 9 字以上而兩句原文並不相似，就是把背景區的前幾句也翻進來。"""
+    src, tgt = _PUNCT.sub("", source or ""), _PUNCT.sub("", target or "")
+    if len(tgt) > 1.4 * len(src) + 4:
+        return True
+    return any(_common_len(tgt, _PUNCT.sub("", t)) >= 9 and _common_len(src, _PUNCT.sub("", s)) < 5
+               for s, t in context if s and t)
+
+
 class HyMTTranslator(OllamaTranslator):
     def default_options(self) -> dict:
         # 官方建議 top_k 20、top_p 0.6、repetition_penalty 1.05；溫度調低讓同一句譯法穩定
         return {"temperature": float(self.cfg.get("temperature", 0.1)), "top_p": 0.6, "top_k": 20,
                 "repeat_penalty": 1.05, "num_ctx": 4096}
 
-    def _prompt(self, text: str, context: Sequence[tuple[str, str]]) -> str:
+    def _prompt(self, text: str, context: Sequence[tuple[str, str]], lang: str = "ja") -> str:
         parts = []
         g = relevant_glossary(self.glossary, [text])
+        if lang == "ja" and self.cfg.get("hymt_ja_names"):
+            # 人名佔位也列進參考翻譯，提醒模型原樣保留（和 Sakura 相同做法）
+            g.update({ph: ph for _k, ph, _v in keep_names(self.glossary) if ph in text})
         if g:
             parts.append("参考下面的翻译：\n" + "\n".join(f"{k} 翻译成 {to_traditional(v, 't2s')}" for k, v in g.items()))
         src = text.replace("\n", " ")
         # translate.hymt_context：最多帶幾句前文（沒設＝全部）；測「前文外洩」能不能從根本減少（E91）
-        n = self.cfg.get("hymt_context")
+        # translate.hymt_ja_context：只給日文用的前文句數（沒設＝照 hymt_context）
+        n = self.cfg.get("hymt_ja_context") if lang == "ja" else None
+        if n is None:
+            n = self.cfg.get("hymt_context")
         if n is not None:
             context = list(context)[-int(n):] if int(n) > 0 else []
-        if context:
-            bg = "\n".join(s for s, _t in context if s)
-            parts.append(f"【背景信息】\n{bg}\n\n请结合背景信息将以下文本翻译为{TARGET}，"
+        # translate.hymt_ja_bg：日文背景放什麼。src＝只放前句原文（預設）；pair＝原文後面接前句譯文
+        if lang == "ja" and self.cfg.get("hymt_ja_bg") == "pair":
+            bg_lines = [f"{s}（{to_traditional(t, 't2s')}）" if t else s for s, t in context if s]
+        else:
+            bg_lines = [s for s, _t in context if s]
+        if lang == "ja" and self.cfg.get("hymt_ja_title") and self.topic:
+            # 直播標題當背景（B2／E95 原本只給 Sakura）
+            bg_lines.insert(0, f"（直播标题：{to_traditional(self.topic, 't2s')}）")
+        # translate.hymt_ja_target：日文的目標語言寫法（預設「中文」，官方範例的寫法）
+        target = str(self.cfg.get("hymt_ja_target") or TARGET) if lang == "ja" else TARGET
+        if bg_lines:
+            bg = "\n".join(bg_lines)
+            parts.append(f"【背景信息】\n{bg}\n\n请结合背景信息将以下文本翻译为{target}，"
                          f"注意只需要输出翻译后的结果，不要额外解释。\n\n【待翻译文本】\n{src}")
         else:
-            parts.append(f"将以下文本翻译为{TARGET}，注意只需要输出翻译后的结果，不要额外解释：\n\n{src}")
+            parts.append(f"将以下文本翻译为{target}，注意只需要输出翻译后的结果，不要额外解释：\n\n{src}")
         return "\n\n".join(parts)
 
     def chat(self, system: str, user: str, options: dict | None = None) -> str:
@@ -78,9 +122,23 @@ class HyMTTranslator(OllamaTranslator):
         return "1.8b" in str(self.model).lower()
 
     def translate(self, text: str, context: Sequence[tuple[str, str]] = (), lang: str = "ja") -> str:
-        raw = _THINK_RE.sub("", self.chat("", self._prompt(text, context))).strip()
+        out = self._translate_once(text, context, lang)
+        # translate.hymt_ja_guard：日文譯文翻到前文去了就不帶前文重翻一次（E138）
+        if lang == "ja" and context and self.cfg.get("hymt_ja_guard", True) and strayed(text, out, context):
+            alt = self._translate_once(text, (), lang)
+            if alt and (not strayed(text, alt, context) or len(alt) < len(out)):
+                return alt
+        return out
+
+    def _translate_once(self, text: str, context: Sequence[tuple[str, str]], lang: str) -> str:
+        used = []
+        if lang == "ja" and self.cfg.get("hymt_ja_names"):
+            # 保留原文的人名先換成羅馬字佔位（names.py，Sakura 的 E76 做法）
+            text, used = protect(text, keep_names(self.glossary))
+        raw = _THINK_RE.sub("", self.chat("", self._prompt(text, context, lang))).strip()
         raw = " ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
-        return postprocess(raw, self.opencc, self.glossary)
+        out = postprocess(raw, self.opencc, self.glossary)
+        return restore(out, used) if used else out
 
     def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),
                         lang: str = "ja") -> list[str]:

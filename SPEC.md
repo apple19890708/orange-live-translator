@@ -64,6 +64,7 @@
 | 語音辨識（可切換） | transformers + PyTorch | 5.24 / 2.11+cu128，**litagin/anime-whisper** | 動畫腔日文 |
 | 語音辨識（實驗） | sherpa-onnx | 2.0.3，ReazonSpeech k2-v2 | 日文專有名詞較準，但會漏句；預設不用 |
 | 翻譯（日文） | Ollama | **Sakura-GalTransl-7B v3.7**（IQ4_XS，4.3GB） | 日翻中專用 |
+| 翻譯（日文，顯示記憶體 8GB 以下） | Ollama | **Sakura-1.5B-Qwen2.5 v1.0**（官方 fp16 在本機壓成 Q8，1.9GB，`small_model.py`） | 日翻中專用；比 Hy-MT2-1.8B 好、比 7B 差（E139）；`translate.models.ja: auto` 自動挑 |
 | 翻譯（英文、日英夾雜） | Ollama | 騰訊 **Hy-MT2-1.8B**（官方 Q8_0 GGUF，顯示記憶體 2.1GB，`hymt.py` 用 raw 模式） | 翻譯專用；英文 chrF 36.7，和 qwen3:8b（36.5，5.2GB）持平但省 3GB（E66） |
 | 翻譯（可切換） | Ollama | 騰訊 **Hy-MT2-7B**（Q4_K_M，4.6GB，`hymt.py`） | 翻譯專用；實測 chrF 24.0～24.4，低於 Sakura（E45），預設不用；**模型已於 11-26 刪除**（和比對用的 LiveTranslate 一起），要用需重新下載 |
 | 翻譯（備選） | OpenAI 相容 API | 任意 | 可改用 OpenRouter 等雲端 |
@@ -116,8 +117,9 @@
 
 | 元件 | 說明 |
 |---|---|
-| `router.py` | 純日文 → Sakura；含英文單字或主要是英文 → Hy-MT2-1.8B；逾時自動改用另一個模型 |
+| `router.py` | 日文（含只夾一兩個英文單字）→ Sakura；連續三個以上英文單字或主要是英文 → Hy-MT2-1.8B（E142）；8GB 以下的顯示卡把次要模型放在處理器（`translate.other_on_cpu`，E146）；逾時自動改用另一個模型 |
 | `sakura.py` | 官方 v3 模板（歷史譯文＋術語表＋原文），溫度 0.1 |
+| `small_model.py`（套件根目錄） | 準備 Sakura-1.5B：下載官方檔、核對、壓成 Q8、登記到 Ollama、刪暫存檔；`--list` 給安裝程式查這台電腦需要的翻譯模型 |
 | `base.py` | 通用提示詞（台灣字幕組語氣、口頭禪可省略、夾雜英文也要翻） |
 | `worker.py` | 帶前 4 句原文／譯文當前文（不放和這句相同的原文）；積壓時同語言最多 3 句合併翻；收回的句子不翻；翻譯記憶（同一句原文沿用第一次的譯文，`translate.memory_size`）預設關閉（拉低翻譯分數，E43） |
 | `quality.py` | 檢查壞掉的譯文：吐出提示詞、殘留假名、原文沒有英文卻冒出羅馬拼音 → 先不帶前文重翻，再換另一個模型；壞譯文不放進前文與記憶 |
@@ -212,6 +214,7 @@
 | Whisper large-v3（int8_float16） | 2.15GB（實測） |
 | anime-whisper（fp16） | 約 2GB |
 | Sakura 7B IQ4_XS（num_ctx 4096） | 4.04GB（實測） |
+| Sakura-1.5B Q8（8GB 以下的顯示卡） | 約 1.9GB（實測；fp16 約 3.3GB） |
 | Hy-MT2-1.8B（英文時才載入） | 約 2.1GB（qwen3:8b 為 5.2GB） |
 | 只有日文 | 約 6.2GB |
 | 日英都用時合計 | 約 8.3GB（原本 qwen3:8b 時約 11.4GB） |

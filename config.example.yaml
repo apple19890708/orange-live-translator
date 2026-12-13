@@ -15,6 +15,7 @@ asr:
   language: auto               # auto（自動判斷）、ja（只聽日文）、en（只聽英文）
   languages: [ja, en]          # auto 時只在這些語言中判斷
   lang_switch_min_s: 2.5       # auto 時：比這更短（秒）的句子不能讓語言切換。短的笑聲、驚呼常被誤判成英文（「へへへ」→「Thank you.」，I25）；多段基準持平，12-02 使用者決定打開（E119）；0 = 關閉
+  lang_switch_confirm: 1       # auto 時：連續幾句（夠長、夠有把握）都判成另一種語言才切換；1 = 一句就切。2 可減少日文直播偶爾一句被當成英文，但英文直播開頭會多錯一句（I25）
   vad_threshold: 0.5           # 0～1，越高越不容易把背景音當人聲
   vad_mode: stateful           # stateful＝連續偵測，保留前後狀態（漏聽較少，E67／E70）；window＝每次重算最近 1 秒（舊做法）
   vad_end_threshold: 0.8       # stateful 專用：「還在說話」的門檻（null = 同 vad_threshold）。這個模型在句間停頓時機率仍偏高，門檻要高一點句子才不會拖長
@@ -50,13 +51,20 @@ translate:
   provider: ollama             # ollama 或 openai（任何 OpenAI 相容 API，例如 OpenRouter）
   model: hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0   # 預設模型（英文、日英夾雜、models 沒列到的語言）；翻譯專用 1.8B，顯示記憶體 2.1GB（qwen3:8b 要 5.2GB），英文 chrF 36.7 vs 36.5（E66）
   models:                      # 依原文語言指定模型；名稱含 sakura 會自動套用 Sakura 專用提示詞
-    ja: hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS   # 日翻中專用，口語和語氣比 qwen3:8b 好
+    ja: auto                   # auto＝依顯示記憶體自動挑（見下面 ja_auto）；也可以直接寫模型名稱
+    # 選項：hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS（日翻中專用，4.3GB）
     # 選項：高精度版 sakura-galtransl-7b-v3.7:q6（6.2GB，多吃約 1.8GB 顯示記憶體），chrF 各組 +0.2～0.5（E107）
+  ja_auto:                     # models.ja 是 auto 時用哪個（12-13 使用者決定）
+    small_gpu_gb: 8            # 顯示記憶體幾 GB（含）以下用 small
+    small: sakura-1.5b-qwen2.5-v1.0:q8   # 佔約 1.9GB；比 Hy-MT2 好、比 7B 差（E139）。由安裝程式下載官方檔案後壓成 Q8
+    large: hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS   # 佔約 4.3GB；日翻中專用，口語和語氣最好
   base_url: http://127.0.0.1:11434
   api_key_env: ""              # provider=openai 時，從這個環境變數讀金鑰
   temperature: 0.2
   keep_alive: 30m              # 主要語言（日文）的翻譯模型用完後留在顯示記憶體多久
   keep_alive_other: 5m         # 其他模型（日文直播偶爾夾英文才用的 Hy-MT2 等）只留這麼久，省約 2.3GB；之後再用到時那句慢約 1 秒（E130）
+  other_on_cpu: auto           # 其他模型放在處理器翻，不佔顯示記憶體：辨識＋兩個翻譯模型同時在顯示卡上要約 8.3GB，8GB 的卡放不下（E146）。
+                               # auto＝顯示卡在 ja_auto.small_gpu_gb（含）以下才這樣做；true／false＝一律／不要。聽譯語言手動選「英文」時，改由英文模型用顯示卡
   raw_prompt: auto             # Hy-MT2 專用：auto = 1.8B 自動改用 raw 模式（Ollama 對它自動產生的對話範本是壞的，E66）
   context_sentences: 4         # 翻譯時附帶前幾句（6、8 句實測 chrF 反而較低，E65）
   partial_translate_s: 2       # 暫定譯文：一句講超過幾秒還沒講完，就先翻已聽到的部分（灰色），定稿後整句重翻蓋掉；0 = 關閉
@@ -64,6 +72,13 @@ translate:
   partial_min_chars: 8          # 暫定譯文：比上次翻的多出幾個字才再翻一次
   partial_model: ""             # 暫定譯文另用的模型（例：hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0，較快）；空白＝和定稿同一個（E109 量測中）
   title_context: true          # 把聽譯分頁的標題（直播標題）當翻譯背景給 Sakura（只放前文區，不給辨識）；chrF 對照組 39.05→39.8、中文 OCR 組 29.0→29.7、調校組持平（E95）
+  hymt_ja_guard: true          # Hy-MT2 翻日文時，譯文把前面幾句也翻進來（比原文長太多、或抄了前文譯文）就不帶前文重翻一次（E138）
+  # 日文交給 Hy-MT2 時（8GB 顯示卡、models.ja 設成 Hy-MT2）才有作用的實驗選項，預設都關閉（E136：都沒有穩定變好）：
+  # hymt_ja_title: false         # 直播標題當背景（調校組 −1.0）
+  # hymt_ja_context: 4           # 日文前文句數（0／1／2 句都較差）
+  # hymt_ja_names: false         # 保留原文的人名換成佔位（基準上沒有差別）
+  # hymt_ja_bg: src              # pair＝背景也附前句譯文（較差）
+  # hymt_ja_target: 中文         # 目標語言寫法（繁体中文：調校組 +1.0、對照組 −0.8）
   memory_size: 0               # 翻譯記憶：同一句原文沿用第一次的譯文（例 3000）；實測翻譯 chrF 26.7→26.3，預設關閉（E43）
   target: zh-TW
   opencc: s2twp                # 簡轉繁＋台灣用語；空白則不轉

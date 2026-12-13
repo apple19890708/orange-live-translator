@@ -9,7 +9,8 @@
 - Windows 10/11、NVIDIA 顯示卡（開發環境：RTX 5070 Ti 16GB）
 - Python 3.12（`py -3.12`）
 - [Ollama](https://ollama.com)，並下載翻譯模型：
-  - `ollama pull hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS`（日翻中專用）
+  - `ollama pull hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS`（日翻中專用，顯示記憶體超過 8GB 時用）
+  - 顯示記憶體 8GB 以下改用 Sakura-1.5B：裝好套件後執行 `.\.venv\Scripts\python.exe -m live_translator.small_model`（下載官方檔案約 3.6GB，在本機壓成 1.9GB 的 Q8）
   - `ollama pull hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0`（英文、日英夾雜及其他，約 1.9GB；騰訊官方 GGUF）
 
 ## 安裝
@@ -38,7 +39,7 @@ py -3.12 -m venv .venv
 ### 切換語言（日文／英文）
 
 - 擴充功能選單的「聽譯語言」，或桌面字幕視窗右鍵 →「聽譯語言」。
-- **自動**：每句自動判斷日文或英文。日文句子夾雜英文時，會改用通用模型翻譯（日翻中專用的 Sakura 會把英文原封不動留著）。**日文**／**英文**：鎖定只聽該語言，判斷不準或混語時用。
+- **自動**：每句自動判斷日文或英文。日文句子裡夾著一段英文（連續三個以上單字）或整句英文時，會改用通用模型翻譯（日翻中專用的 Sakura 會把整段英文原封不動留著）；只夾一兩個英文單字就由 Sakura 直接翻。顯示記憶體 8GB 以下時，通用模型放在處理器翻（不佔顯示記憶體，每句慢約 0.5 秒），手動選「英文」才改用顯示卡。**日文**／**英文**：鎖定只聽該語言，判斷不準或混語時用。
 - 兩邊選單會同步，關掉重開也會沿用擴充功能上次的選擇。
 - **顯示記憶體跟著選擇走**（只有手動切換時才換，不會自動判斷）：選**英文**會立刻移出日文翻譯模型 Sakura（省約 4.3GB，只留英文模型 2.3GB）；選**日文**或**自動**會先載入 Sakura，英文模型用到才載入、用完 5 分鐘退出。
 
@@ -117,7 +118,7 @@ py -3.12 -m venv .venv
 - 評分辨識設定（需要參考逐字稿）：`.\.venv\Scripts\python.exe scripts\eval_asr.py 音檔 參考稿.txt --set prompt_chars=60 --set prompt_chars=150`，會印出每組設定的字元錯誤率
 - 每場聽譯的聲音存在 `logs/live-*.pcm`（和字幕紀錄同名），可以直接當上面工具的音檔
 - 比較辨識模型：`.\.venv\Scripts\python.exe scripts\compare_asr.py 音檔 --start 0 --end 90`，結果在 `docs/asr-compare.md`
-- `translate.models`：依語言指定模型，預設日文用 Sakura、英文用 `translate.model`（Hy-MT2-1.8B）
+- `translate.models`：依語言指定模型，預設日文是 `auto`（顯示記憶體 8GB 以下用 Sakura-1.5B，其他用 Sakura-7B，見 `translate.ja_auto`）、英文用 `translate.model`（Hy-MT2-1.8B）
 - `asr.incomplete_hold_ms`：句子像沒講完（〜て、〜けど、and…）時多等多久再切句，預設 1000
 - 比較翻譯模型：`.\.venv\Scripts\python.exe scripts\compare_models.py logs\live-xxx.srt`，結果在 `docs/translation-compare.md`
 - `translate.provider: openai` + `base_url` + `api_key_env`：改用 OpenRouter 等雲端 API

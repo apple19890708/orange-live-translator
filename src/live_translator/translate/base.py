@@ -188,9 +188,10 @@ def _build_single(cfg, glossary: dict[str, str]) -> Translator:
     provider = (cfg.get("provider") or "ollama").lower()
     if provider == "ollama":
         if "sakura" in str(cfg["model"]).lower():
-            from .sakura import SakuraTranslator
+            from .sakura import SakuraSmallTranslator, SakuraTranslator
 
-            return SakuraTranslator(cfg, glossary)
+            small = "1.5b" in str(cfg["model"]).lower()
+            return (SakuraSmallTranslator if small else SakuraTranslator)(cfg, glossary)
         if any(k in str(cfg["model"]).lower() for k in ("hy-mt", "hunyuan-mt")):
             from .hymt import HyMTTranslator
 
