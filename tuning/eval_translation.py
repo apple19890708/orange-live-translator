@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import re
 import sys
@@ -96,7 +97,7 @@ def asr_cache_key(cfg, vid: str, pcm: Path, engine, corrections, added) -> str:
 
     h = hashlib.sha256()
     st = pcm.stat()
-    code = sorted((HERE.parent / "src" / "live_translator" / "asr").glob("*.py")) + [HERE / "run_cases.py"]
+    code = sorted((HERE.parent / "src" / "live_translator" / "asr").glob("*.py"))
     for part in (vid, st.st_size, st.st_mtime_ns, json.dumps(dict(cfg.asr), sort_keys=True, default=str),
                  repr(sorted(getattr(engine, "hotwords", {}).items()) if isinstance(getattr(engine, "hotwords", None), dict)
                       else getattr(engine, "hotwords", None)),
@@ -104,6 +105,8 @@ def asr_cache_key(cfg, vid: str, pcm: Path, engine, corrections, added) -> str:
         h.update(str(part).encode("utf-8"))
     for f in code:
         h.update(f.read_bytes())
+    # run_cases.py 只算 recognize() 這段：改到清紀錄、翻譯等其他部分時不用重新辨識（12-14：曾因此白白失效，重算要約 3 小時）
+    h.update(inspect.getsource(recognize).encode("utf-8"))
     return f"{vid}-{h.hexdigest()[:16]}"
 
 

@@ -47,7 +47,15 @@ _TW_FIXES = {"釋出會": "發表會", "釋出了新": "發表了新", "大亂�
              "型別": "類型", "電影后": "電影後",
              # 12-13 夜間 E140：1.5B／7B 的基準譯文有、人工字幕從不用的對岸說法
              "報道": "報導", "西紅柿": "番茄", "金槍魚": "鮪魚", "芝士": "起司", "零花錢": "零用錢",
-             "早上好": "早安", "粘": "黏"}
+             "早上好": "早安", "粘": "黏",
+             # 12-14 E148：基準譯文常見、人工字幕 0 次（賬號 108 句、谷歌 21 句）
+             "賬": "帳", "谷歌": "Google"}
+# 「想象」台灣寫「想像」（E148）；「理想象徵、夢想象牙塔」這種跨詞的不動
+_XIANG_RE = re.compile(r"(?<![夢理思構幻妄聯])想象(?![徵牙棋群])")
+# OpenCC 遇到「精華里、推特里」這類沒收錄的詞不會轉「裡」（E148）；「公里、里昂、拿坡里」不能動，所以只列確定的詞
+_LI_RE = re.compile(r"(精華|推特|演唱會|畫面|飲料|部落格|東西|hololive)里(?![亞奧昂])", re.IGNORECASE)
+# 對岸引號 “…” → 台灣引號 「…」（E148）
+_QUOTE_RE = re.compile(r"“([^“”]*)”")
 # 「讚」：OpenCC 把「赞」一律轉成「贊」；「贊助、贊成、贊同」才是「贊」（E140）
 _ZAN_RE = re.compile(r"贊(?!助|成|同|許|否)")
 # 語助詞「咯」台灣寫「囉」；「咯咯笑」是狀聲詞，不動（E140）
@@ -73,6 +81,9 @@ def fix_tw_terms(text: str) -> str:
     for a, b in _TW_FIXES.items():
         text = text.replace(a, b)
     text = _RIYUAN_RE.sub("日圓", text)
+    text = _XIANG_RE.sub("想像", text)
+    text = _LI_RE.sub(r"\1裡", text)
+    text = _QUOTE_RE.sub(r"「\1」", text)
     text = _LO_RE.sub("囉", _ZAN_RE.sub("讚", text))
     text = _DAYS_AFTER_RE.sub("天後", text)
     text = _GAN_RE.sub("干", text)

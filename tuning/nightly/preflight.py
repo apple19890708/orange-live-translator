@@ -51,6 +51,32 @@ def pid_alive(pid: int) -> bool:
     return code.value == 259                 # STILL_ACTIVE
 
 
+def is_our_app(pid: int) -> bool:
+    """app.pid 的編號是不是真的是本程式。電腦重開後，編號可能被別的程式拿去用（12-13 誤判過）。
+    讀不到命令列時當成「是」：寧可少跑評測，也不要和使用者搶顯示卡。"""
+    if not pid_alive(pid):
+        return False
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; $p.Name + '|' + $p.CommandLine"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        return looks_like_app(r.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def looks_like_app(info: str) -> bool:
+    """info＝「執行檔名稱|命令列」。"""
+    name, _, cmd = info.strip().partition("|")
+    if not name:
+        return True     # 讀不到
+    if "python" not in name.lower():
+        return False
+    return not cmd or "live_translator" in cmd
+
+
 def port_open(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.5)
@@ -80,7 +106,7 @@ def main() -> int:
         pid = int((LOGS / "app.pid").read_text().strip())
     except (OSError, ValueError):
         pass
-    out["程式行程"] = bool(pid and pid_alive(pid))
+    out["程式行程"] = bool(pid and is_our_app(pid))
     out["8765 有人在聽"] = port_open(8765)
     name, growing = newest_pcm_growing()
     out["最新錄音"] = name

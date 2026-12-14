@@ -11,7 +11,7 @@ OCR 模型：RapidOCR（`rapidocr_onnxruntime`）＋作者 Hugging Face `SWHL/Ra
 - 約 1/4 的句子有錯字或漏字（多半一兩個字），**只能當同一批影片、不同設定之間的相對比較**。
 
 步驟：
-1. 用 make_ref.py 的 download() 下載 720p 影像＋聲音到 `cache/nightly/`（處理完刪除）。
+1. 用 make_ref.py 的 download() 下載 360p 影像＋聲音到 `cache/nightly/`（處理完刪除）。
 2. 每 0.5 秒一張畫面，取下方 70%～97%；字幕區和上一張差很多才重新 OCR。
 3. 只留字最大的那一行（字幕），信心 < 0.8 的框不要；連續相同的文字合併成一句（start～end）。
 4. 輸出到 `tuning/benchmark/zh_ocr/`：`<id>.pcm`、`<id>.ref.json`（start、end、text）、`<id>.meta.json`。
@@ -149,7 +149,7 @@ def main() -> None:
             print(f"{f.name}: {len(old)} → {len(new)} 句")
         return
 
-    video, audio_file, info = download(args.url, 720)
+    video, audio_file, info = download(args.url, 360)   # 手冊同意的是 360p
     vid = info["id"]
     print(f"[zh-ocr] {vid}：{info.get('title', '')}", flush=True)
     from live_translator.audio.file_source import load_audio

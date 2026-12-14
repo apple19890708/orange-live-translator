@@ -151,4 +151,4 @@ log:
   keep_srt: 100                # 字幕紀錄（logs/*.srt）只保留最近幾場；0＝不清
   keep_flagged: 200            # 右鍵「這句怪怪的」標記過的段落：舊錄音刪掉前先剪到 logs/flagged/（每段約 1MB），最多留幾段
   subs_cache_mb: 200           # 影片字幕翻譯快取（cache/subs）上限，超過就刪最舊的；0＝不清
-  trim_ollama_log_mb: 500      # Ollama 自己的紀錄檔（%LOCALAPPDATA%\Ollama\server.log）每翻一句寫好幾行、不會自動清，啟動時超過這個大小（MB）就清空；0＝不清
+  trim_ollama_log_mb: 500      # Ollama 自己的紀錄檔（%LOCALAPPDATA%\Ollama\server.log）每翻一句寫好幾行、不會自動清；啟動時與之後每 10 分鐘檢查，超過這個大小（MB）就清空；0＝不清

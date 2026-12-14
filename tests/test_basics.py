@@ -2932,3 +2932,67 @@ def test_eval_tools_trim_ollama_log(monkeypatch):
     run_cases.trim_log({"log": {"trim_ollama_log_mb": 123}})
     run_cases.trim_log({})
     assert got == [123.0, 500.0]
+
+
+def test_zh_fillers_leave_no_stray_punctuation():
+    from live_translator.translate.fillers import strip_zh_fillers
+
+    assert strip_zh_fillers("喂，拜託了。！") == "喂，拜託了。"
+    assert strip_zh_fillers("有嗎？是嗎？。") == "有嗎？是嗎？"
+    assert strip_zh_fillers("！討厭！！等一下！") == "討厭！！等一下！"
+    assert strip_zh_fillers("城堡！？") == "城堡！？"
+    assert strip_zh_fillers("！") == "！"
+
+
+def test_watch_ollama_log_keeps_checking(monkeypatch):
+    """程式開著時會重複檢查 Ollama 紀錄檔；某次失敗不會停掉；0＝不做。"""
+    import threading
+
+    import live_translator.translate.ollama as ol
+    from live_translator.housekeeping import watch_ollama_log
+
+    got, stop = [], threading.Event()
+
+    def fake(mb):
+        got.append(mb)
+        if len(got) == 1:
+            raise OSError("檔案被鎖住")
+        if len(got) >= 3:
+            stop.set()
+        return 0
+
+    monkeypatch.setattr(ol, "trim_ollama_log", fake)
+    assert watch_ollama_log(0, 0.01, stop) is None
+    t = watch_ollama_log(500, 0.01, stop)
+    t.join(5)
+    assert not t.is_alive() and got == [500, 500, 500]
+
+
+def test_preflight_recognizes_our_process():
+    """開工檢查：app.pid 的編號被別的程式拿去用時，不能當成本程式在執行（12-13 誤判）。"""
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parents[1] / "tuning" / "nightly" / "preflight.py"
+    spec = importlib.util.spec_from_file_location("preflight_under_test", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    assert m.looks_like_app("pythonw.exe|D:\\x\\pythonw.exe -m live_translator live")
+    assert not m.looks_like_app("chrome.exe|chrome.exe --type=renderer")
+    assert not m.looks_like_app("python.exe|python.exe other.py")
+    assert m.looks_like_app("python.exe|") and m.looks_like_app("")   # 讀不到就保守當成是
+
+
+def test_tw_wording_e148():
+    """E148：想象→想像、賬→帳、谷歌→Google、精華里→精華裡、“”→「」；跨詞、地名、單位不動。"""
+    from live_translator.translate.fillers import live_wording
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("比我想象中還快") == "比我想像中還快"
+    assert fix_tw_terms("這是理想象徵") == "這是理想象徵"
+    assert fix_tw_terms("你的賬號在谷歌上") == "你的帳號在Google上"
+    assert fix_tw_terms("精華里剛好有") == "精華裡剛好有"
+    assert fix_tw_terms("跑了十公里，吃拿坡里披薩") == "跑了十公里，吃拿坡里披薩"
+    assert fix_tw_terms("說“不錯喔”") == "說「不錯喔」"
+    assert live_wording("", "吶，咱們走吧，咱餓了") == "欸，我們走吧，我餓了"
+    assert live_wording("", "大聲吶喊") == "大聲吶喊"
