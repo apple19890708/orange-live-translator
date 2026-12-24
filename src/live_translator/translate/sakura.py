@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from .base import relevant_glossary
+from .base import glossary_for, relevant_glossary
 from .hymt import _PUNCT, strayed
 from .names import keep_names, protect, restore
 from .ollama import OllamaTranslator
@@ -23,6 +23,10 @@ SAKURA_SYSTEM = (
 
 # 模型偶爾把提示詞接在譯文後面（11-26 使用者看到「…嘛。[笑] 參考以下術語表（可為空，格式為src->dst #備註）： 事故」）
 _LEAK = re.compile(r"\s*(?:\[笑\]\s*)?(?:参考以下术语表|參考以下術語表|根据以上术语表|根據以上術語表|历史翻译：|歷史翻譯：|src->dst).*$")
+
+
+_CLAUSE = re.compile(r"(?<=[!?！？。])")
+CLAUSE_RESCUE = True  # E153 的開關（量測時關掉比較用）
 
 
 def strip_leak(text: str) -> str:
@@ -61,14 +65,45 @@ class SakuraTranslator(OllamaTranslator):
         parts.append("\n".join(ln.replace("\n", " ") for ln in lines))
         return "\n".join(parts)
 
+    def _missed_terms(self, text: str, out: str) -> dict[str, str]:
+        """原文有、譯文卻沒照詞彙表翻的詞（1.5B 不太聽術語表，例：アルバム→相簿）。"""
+        terms, rest, missed = relevant_glossary(self.glossary, [text]), text, {}
+        for k in sorted(terms, key=len, reverse=True):
+            # 只出現在較長的詞裡面的不算（「キロメートル→公里」裡的「メートル→公尺」）
+            if k in rest and terms[k] and k != terms[k] and terms[k] not in out:
+                missed[k] = terms[k]
+            rest = rest.replace(k, "\n")
+        return missed
+
     def translate(self, text: str, context: Sequence[tuple[str, str]] = (), lang: str = "ja") -> str:
+        terms = [v for k, v in self.glossary.items() if k and v and k in text]
+        out = fix_latin_terms(self._translate_once(text, context), terms)
+        if context and overlong(text, out):
+            # 7B 偶爾也把前一句接在後面（E201）。只看長度：「抄了前句的字」多半是正常的前後呼應，重翻反而變差
+            alt = fix_latin_terms(self._translate_once(text, ()), terms)
+            if alt and len(alt) < len(out) and not too_short(text, alt):
+                out = alt
+        missed = self._missed_terms(text, out)
+        if not missed or not out:
+            return out
+        # 7B 偶爾也沒照術語表翻（ホロドリ→「霍羅多利」，約每千句 1～2 句）：先把詞換成中文再翻一次，有變少才採用（E183）
+        src = text
+        for k in sorted(missed, key=len, reverse=True):
+            src = src.replace(k, to_traditional(missed[k], "t2s"))
+        alt = fix_latin_terms(self._translate_once(src, context), terms)
+        if (alt and len(self._missed_terms(text, alt)) < len(missed)
+                and not strayed(text, alt, context) and not too_short(text, alt)):
+            return alt
+        return out
+
+    def _translate_once(self, text: str, context: Sequence[tuple[str, str]]) -> str:
         # 保留原文的人名先換成羅馬字佔位，否則會被音譯（ウタノ→烏塔諾，names.py）
         text, used = protect(text, keep_names(self.glossary))
         raw = self.chat(SAKURA_SYSTEM, self._prompt([text], context))
         raw = _THINK_RE.sub("", raw).strip()
         # 單句：模型偶爾會換行，合併成一行
         raw = " ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
-        return restore(postprocess(strip_leak(raw), self.opencc, self.glossary), used)
+        return restore(postprocess(strip_leak(raw), self.opencc, glossary_for(self.glossary, text)), used)
 
     def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),
                         lang: str = "ja") -> list[str]:
@@ -89,7 +124,7 @@ class SakuraTranslator(OllamaTranslator):
                 ctx.append((ln, t))
                 result.append(t)
             return result
-        return [restore(postprocess(t, self.opencc, self.glossary), u) for t, (_p, u) in zip(out_lines, prot)]
+        return [restore(postprocess(t, self.opencc, glossary_for(self.glossary, p)), u) for t, (p, u) in zip(out_lines, prot)]
 
 
 SMALL_SYSTEM = (
@@ -97,6 +132,11 @@ SMALL_SYSTEM = (
     "并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。"
 )
 SMALL_ASK = "将下面的日文文本翻译成中文："
+
+
+def overlong(source: str, target: str) -> bool:
+    """譯文比原文長很多（中文通常比日文短）：多半是把前文也翻進來（E201）。"""
+    return len(_PUNCT.sub("", target or "")) > 1.4 * len(_PUNCT.sub("", source or "")) + 4
 
 
 def too_short(source: str, target: str) -> bool:
@@ -141,15 +181,36 @@ class SakuraSmallTranslator(SakuraTranslator):
         text, used = protect(text.replace("\n", " "), keep_names(self.glossary))
         raw = _THINK_RE.sub("", self.chat_messages(self._messages(text, context))).strip()
         raw = " ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
-        out = restore(postprocess(strip_leak(raw), self.opencc, self.glossary), used)
+        out = restore(postprocess(strip_leak(raw), self.opencc, glossary_for(self.glossary, text)), used)
         return fix_latin_terms(out, terms)
 
-    def _missed_terms(self, text: str, out: str) -> dict[str, str]:
-        """原文有、譯文卻沒照詞彙表翻的詞（1.5B 不太聽術語表，例：アルバム→相簿）。"""
-        return {k: v for k, v in relevant_glossary(self.glossary, [text]).items() if v and k != v and v not in out}
+    def _with_san(self, text: str) -> str:
+        names = keep_names(self.glossary)
+        src = text
+        for k, _ph, _v in names:
+            src = re.sub(rf"(?<![ァ-ヺー]){re.escape(k)}(?![ァ-ヺー]|さん|ちゃん|くん|様|先輩)", k + "さん", src)
+        if src == text:
+            return ""
+        out = self._once(src, ())
+        for _k, _ph, v in names:
+            out = re.sub(rf"({re.escape(v)})(?:小姐|先生|桑)", r"\1", out)
+        return out
+
+    def _lost_names(self, text: str, out: str) -> int:
+        """「照原文保留」的名字（ウタノ）有幾個沒出現在譯文裡；_missed_terms 不看這種詞。"""
+        return sum(v not in out for _ph, v in protect(text, keep_names(self.glossary))[1])
 
     def translate(self, text: str, context: Sequence[tuple[str, str]] = (), lang: str = "ja") -> str:
         out = self._once(text, context)
+        lost = self._lost_names(text, out)
+        if lost:
+            # 名字被譯成「她」：先不帶前文重翻，再試在名字後面加「さん」讓模型認得是人名（C08，E210）
+            tries = [lambda: self._once(text, ())] if context else []
+            for attempt in [*tries, lambda: self._with_san(text)]:
+                alt = attempt()
+                if alt and not too_short(text, alt) and self._lost_names(text, alt) < lost:
+                    out = alt
+                    break
         # 和 Hy-MT2 一樣偶爾會把前文也翻進來（E138 的檢查），或只吐幾個字漏掉整句：不帶前文重翻一次
         if context and (strayed(text, out, context) or too_short(text, out)):
             alt = self._once(text, ())
@@ -165,7 +226,27 @@ class SakuraSmallTranslator(SakuraTranslator):
             if (alt and len(self._missed_terms(text, alt)) < len(missed)
                     and not strayed(text, alt, context) and not too_short(text, alt)):
                 return alt
+            # 還是漏：長句裡 1.5B 會把詞和前後的字黏在一起理解（C20「人骨パチパチ」→「送人骨」），
+            # 把句子在句末標點切開、逐小句翻（E153）
+            alt = self._by_clause(text, context) if CLAUSE_RESCUE else ""
+            if (alt and len(self._missed_terms(text, alt)) < len(missed)
+                    and not strayed(text, alt, context) and not too_short(text, alt)):
+                return alt
         return out
+
+    def _by_clause(self, text: str, context: Sequence[tuple[str, str]]) -> str:
+        """在 ！？。 後面切成小句，逐句翻再接起來；只有一句就不做（回傳空字串）。"""
+        parts = [p for p in _CLAUSE.split(text) if p.strip()]
+        if len(parts) < 2:
+            return ""
+        ctx, out = list(context), []
+        for p in parts:
+            t = self._once(p, ctx)
+            if not t:
+                return ""
+            out.append(t)
+            ctx.append((p, t))
+        return "".join(out)
 
     def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),
                         lang: str = "ja") -> list[str]:

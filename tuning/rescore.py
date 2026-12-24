@@ -24,8 +24,8 @@ def main() -> None:
     for f in sys.argv[1:]:
         for vid, d in json.loads(Path(f).read_text(encoding="utf-8")).items():
             ref = "".join(d["refs"])
-            before = chrf("".join(d["ours"]), ref)
-            after = chrf("".join(fix_tw_terms(t) for t in d["ours"]), ref)
+            before = chrf("".join(d["ours"]), ref, group=d["group"])
+            after = chrf("".join(fix_tw_terms(t) for t in d["ours"]), ref, group=d["group"])
             groups.setdefault(d["group"], []).append((before, after))
             print(f"{vid} {d['group']:8s} {before:5.1f} → {after:5.1f}")
     for g, xs in groups.items():

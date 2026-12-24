@@ -22,11 +22,20 @@ class OllamaTranslator(Translator):
         # 模型放在處理器、不佔顯示記憶體（小顯示卡的「次要」模型，見 RoutingTranslator.set_main）
         self.on_cpu = False
 
-    def unload(self) -> None:
-        """讓 Ollama 立刻把模型移出顯示記憶體（關閉程式時呼叫）。"""
+    def installed(self, model: str) -> bool:
+        """Ollama 裡有沒有這個模型。查不到（Ollama 沒開）就當作有，翻譯時會照原本的錯誤處理。"""
+        try:
+            r = self.client.get(f"{self.base_url}/api/tags", timeout=5)
+            names = {str(m.get("name", "")).lower() for m in r.json()["models"]}
+        except Exception:  # noqa: BLE001
+            return True
+        return model.lower() in names or f"{model.lower()}:latest" in names
+
+    def unload(self, model: str | None = None) -> None:
+        """讓 Ollama 立刻把模型移出顯示記憶體（關閉程式、換模型時呼叫）。"""
         try:
             self.client.post(f"{self.base_url}/api/generate",
-                             json={"model": self.model, "keep_alive": 0}, timeout=5)
+                             json={"model": model or self.model, "keep_alive": 0}, timeout=5)
         except Exception:
             pass
 

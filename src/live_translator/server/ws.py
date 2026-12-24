@@ -80,7 +80,8 @@ class WSServer:
                  on_engine: Callable[[str], None] | None = None,
                  on_media_time: Callable[[dict], None] | None = None,
                  on_outdated: Callable[[str], None] | None = None,
-                 on_overlay: Callable[[str], None] | None = None):
+                 on_overlay: Callable[[str], None] | None = None,
+                 on_subs_idle: Callable[[bool], None] | None = None):
         self.host, self.port = host, port
         self.status = status
         self.translator = translator
@@ -91,6 +92,8 @@ class WSServer:
         self.on_shutdown = on_shutdown    # OrangeLiveTranslate.exe 要求正常關閉
         self.on_engine = on_engine        # 切換辨識模型 whisper / anime
         self.on_media_time = on_media_time  # 聽譯中分頁的影片播放時間
+        self.on_subs_idle = on_subs_idle  # 沒有影片字幕要翻了（True＝剛翻完；False＝沒有字幕、換走或失敗）
+        self.subs_active = 0              # 正在翻和排隊中的影片字幕
         self.on_overlay = on_overlay      # 桌面字幕視窗顯示時機 auto / always / hidden
         self.on_outdated = on_outdated    # 開始聽譯的擴充功能是舊版（參數：它回報的版本，舊版是空字串）
         self.ext_versions: dict[ServerConnection, str] = {}
@@ -289,9 +292,12 @@ class WSServer:
             return translate_video(video_id, self.translator, self.model_name, on_progress=progress,
                                    position=position)
 
+        finished = False
+        self.subs_active += 1
         try:
             cues = await loop.run_in_executor(self._pool, job)
             if cues is not None:
+                finished = True
                 # 全部批次都跑完（少數句子翻失敗也算結束，下次載入會補翻）
                 await self._send(ws, {"type": "video_cues", "video_id": video_id, "total": len(cues),
                                       "translated": sum(1 for c in cues if c.done), "done": True, "cues": []})
@@ -307,3 +313,7 @@ class WSServer:
             print(f"[subs] {video_id} 失敗：{e!r}")
             await self._send(ws, {"type": "video_error", "video_id": video_id, "reason": "error",
                                   "message": str(e)[:200]})
+        finally:
+            self.subs_active -= 1
+            if self.subs_active == 0 and self.on_subs_idle:
+                self.on_subs_idle(finished)

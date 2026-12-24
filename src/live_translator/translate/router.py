@@ -41,10 +41,15 @@ def text_lang(text: str, asr_lang: str) -> str:
 
 
 class RoutingTranslator(Translator):
+    _main_lang = "ja"
+    _save_gpu = False     # 選單「省顯示卡模式」（set_save_gpu）
+    _ja_full = ""         # 平常用的日文模型；省顯示卡模式關掉時換回來
+
     def __init__(self, cfg, glossary, by_lang: dict[str, Translator], default: Translator):
         super().__init__(cfg, glossary)
         self.by_lang = by_lang
         self.default = default
+        self._ja_full = getattr(by_lang.get("ja"), "model", "")
         self._ready = False      # 建立時模型都還沒載入，不用移出
         self.set_main(str(cfg.get("warmup_lang", "ja")))
         self._ready = True
@@ -56,6 +61,7 @@ class RoutingTranslator(Translator):
         """主要語言的模型用完留 translate.keep_alive（預設 30 分）；其他模型只留 translate.keep_alive_other（預設 5 分）。
         日文直播偶爾夾一句英文就叫 Hy-MT2，以前它會白佔 2.3GB 半小時（E130）。
         小顯示卡（translate.other_on_cpu）時，其他模型放在處理器翻，不佔顯示記憶體（E146）。"""
+        self._main_lang = lang
         main = self.by_lang.get(lang, self.default)
         long_ = str(self.cfg.get("keep_alive") or "30m")
         short = str(self.cfg.get("keep_alive_other") or "5m")
@@ -64,16 +70,54 @@ class RoutingTranslator(Translator):
                 continue
             same = getattr(t, "model", None) == getattr(main, "model", None)
             t.keep_alive = long_ if same else short
-            on_cpu = self.cfg.get("other_on_cpu") is True and not same
+            # 省顯示卡模式只把通用（英文）模型放處理器；Sakura-7B 在處理器上太慢
+            on_cpu = (self.cfg.get("other_on_cpu") is True or (self._save_gpu and t is self.default)) and not same
             if on_cpu != getattr(t, "on_cpu", False):
                 t.on_cpu = on_cpu
                 if self._ready:
                     t.unload()     # 先移出，下次才會載入到新的位置（否則 Ollama 沿用原本的位置）
 
+    def _save_model(self) -> str:
+        """省顯示卡模式要換成的日文模型；沒得換（已經是它、不是 Sakura-7B、沒設定）就回傳空字串。"""
+        from .sakura import SakuraTranslator
+
+        model = str(self.cfg.get("save_gpu_ja") or "")
+        return model if type(self.by_lang.get("ja")) is SakuraTranslator and model != self._ja_full else ""
+
+    def can_save_gpu(self) -> bool:
+        """省顯示卡模式有沒有作用（8GB 以下的顯示卡本來就是最省的組合，不用顯示選項）。"""
+        other = (hasattr(self.default, "on_cpu") and self.cfg.get("other_on_cpu") is not True
+                 and self.default.model != self._ja_full)
+        return bool(self._save_model()) or other
+
+    def set_save_gpu(self, on: bool) -> bool:
+        """省顯示卡模式：日文換成較小的模型（translate.save_gpu_ja），通用（英文）模型改用處理器。
+        立刻生效；換掉的模型先移出顯示記憶體。省記憶體版沒有下載時不換日文模型，回傳 False。"""
+        self._save_gpu = on
+        ok = True
+        small = self._save_model()
+        if small:
+            ja = self.by_lang["ja"]
+            if on and not ja.installed(small):
+                small, ok = self._ja_full, False
+            want = small if on else self._ja_full
+            old = ja.model
+            if want != old:
+                ja.model = want      # 先換名字再移出舊的，之後的句子才不會又把舊模型載入
+                ja.unload(old)
+        self.set_main(self._main_lang)
+        return ok
+
     def set_topic(self, title: str) -> None:
         super().set_topic(title)
         for t in [self.default, *self.by_lang.values()]:
             t.set_topic(title)
+
+    def set_title_names(self, title: str) -> None:
+        """裡面真正翻譯的模型也要換詞彙表，只換外殼的不會生效（E149 評測曾因此白跑）。"""
+        super().set_title_names(title)
+        for t in self._all():
+            t.set_title_names(title)
 
     def pick(self, lang: str, text: str = "") -> Translator:
         if text and has_english_phrase(text):
@@ -137,9 +181,21 @@ class RoutingTranslator(Translator):
     def unload(self) -> None:
         for t in self._all():
             t.unload()
+        self.unload_unused_ja()
+
+    def unload_unused_ja(self) -> None:
+        """省顯示卡模式換掉的那個日文模型再移出一次。換的當下如果它正在載入，那次「移出」會沒有作用，
+        它就白佔 6GB 半小時（12-24 使用者開程式時實際發生）。沒載入時送「移出」沒有影響。"""
+        small, ja = self._save_model(), self.by_lang.get("ja")
+        if small:
+            for m in {small, self._ja_full} - {ja.model}:
+                ja.unload(m)
 
     def all_models(self) -> list[str]:
-        return list(dict.fromkeys(getattr(t, "model", "") for t in [self.default, *self.by_lang.values()]))
+        """可能載入的模型（強制結束程式後用來移出顯示記憶體），含省顯示卡模式會換到的。"""
+        names = [*(getattr(t, "model", "") for t in [self.default, *self.by_lang.values()]),
+                 self._ja_full, self._save_model()]
+        return [m for m in dict.fromkeys(names) if m]
 
     def model_for(self, lang: str) -> str:
         return getattr(self.by_lang.get(lang, self.default), "model", "")

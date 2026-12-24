@@ -14,8 +14,8 @@ from typing import Callable
 
 from ..events import SubtitleEvent
 from .base import Translator
-from .fillers import live_wording
-from .quality import normalize_source, problems
+from .fillers import add_tail, live_wording
+from .quality import normalize_source, problems, wrong_numbers
 
 _MEANINGFUL = re.compile(r"[\w぀-ヿ一-鿿]")
 
@@ -38,6 +38,7 @@ class TranslationWorker:
         self._thread: threading.Thread | None = None
         self.last_latency = 0.0
         self._retracted: set[int] = set()
+        self.check_numbers = True   # 數字譯錯時重翻（E198）；量測比較時可以關掉
         # 暫定譯文：句子講超過 partial_translate_s 秒、而且比上次翻的多出 partial_min_chars 個字才翻；0 = 關閉
         self.partial_s = max(0.0, float(partial_translate_s or 0))
         self.partial_min_chars = max(1, int(partial_min_chars))
@@ -122,7 +123,7 @@ class TranslationWorker:
         if ev.id in self._finalized or ev.id in self._retracted:
             return
         if lang == "ja":
-            tgt = live_wording(mt, tgt, keep)
+            tgt = add_tail(ev.source, live_wording(mt, tgt, keep))
         self.on_event(SubtitleEvent(ev.id, "partial", ev.source, tgt, ev.start, ev.end, ev.lang))
 
     def _translate(self, batch: list[SubtitleEvent]) -> list[SubtitleEvent]:
@@ -191,6 +192,8 @@ class TranslationWorker:
                 # 譯文只剩標點（例：「んんっ!」→「！？」）：沒有內容，從畫面收掉
                 out.append(SubtitleEvent(ev.id, "retract", ev.source, lang=ev.lang))
                 continue
+            if (ev.lang or "ja") == "ja":
+                tgt = add_tail(ev.source, tgt)  # 語尾只加在畫面上，不進前文與記憶
             out.append(SubtitleEvent(ev.id, "translated", ev.source, tgt, ev.start, ev.end, ev.lang))
         return out
 
@@ -208,26 +211,41 @@ class TranslationWorker:
         while len(self.memory) > self.memory_size:
             self.memory.popitem(last=False)
 
+    def _fix_numbers(self, text: str, tgt: str, lang: str, keep: list[str]) -> str:
+        """數字譯錯（「40%オフ」→「8折」）時不帶前文重翻一次；重翻的數字全對、也沒有其他問題才換掉（E198）。"""
+        if lang != "ja" or not self.check_numbers or not wrong_numbers(tgt, text):
+            return tgt
+        try:
+            alt = self.translator.translate(text, [], lang)
+        except Exception:
+            return tgt
+        if not alt or wrong_numbers(alt, text) or problems(alt, text, [], keep) or len(alt) < 0.6 * len(tgt):
+            return tgt
+        print(f"[translate] 重翻（數字）：{tgt[:40]} → {alt[:40]}")
+        return alt
+
     def _repair(self, text: str, tgt: str, ctx: list[tuple[str, str]], lang: str) -> tuple[str, bool]:
         """譯文明顯壞掉時重翻：先不帶前文，再換另一個模型。回傳（譯文, 是否沒問題）。"""
         # 詞彙表指定保留原文的詞（例：ウタノ→ウタノ）不算殘留假名
         keep = [v for k, v in (getattr(self.translator, "glossary", None) or {}).items() if k and v and k in text]
         issues = problems(tgt, text, ctx, keep)
         if not issues:
-            return tgt, True
+            return self._fix_numbers(text, tgt, lang, keep), True
         tries = [(tgt, issues)]
-        attempts = [lambda: self.translator.translate(text, [], lang)]
+        # 不帶前文重翻就不可能抄到前文，檢查時也不能拿前文來比：連喊同一句（「森の家!森の家!」）時，
+        # 前文本來就有一樣的譯文，會一直被誤判成抄前文，最後顯示「（翻譯失敗）」（E178）
+        attempts = [(lambda: self.translator.translate(text, [], lang), [])]
         other = getattr(self.translator, "translate_other", None)
         if other:
-            attempts.append(lambda: other(text, ctx, lang))
-        for attempt in attempts:
+            attempts.append((lambda: other(text, ctx, lang), ctx))
+        for attempt, seen in attempts:
             try:
                 alt = attempt()
             except Exception:
                 continue
             if alt is None:
                 continue
-            alt_issues = problems(alt, text, ctx, keep)
+            alt_issues = problems(alt, text, seen, keep)
             if not alt_issues:
                 print(f"[translate] 重翻（{'、'.join(issues)}）：{tgt[:40]} → {alt[:40]}")
                 return alt, True

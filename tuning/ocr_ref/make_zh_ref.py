@@ -38,14 +38,23 @@ OUT = ROOT / "tuning" / "benchmark" / "zh_ocr"
 REPO, REC = "SWHL/RapidOCR", "PP-OCRv4/ch_PP-OCRv4_rec_server_infer.onnx"
 BAND = (0.70, 0.97)
 STEP = 0.5
+THREADS = 8   # 不限制的話會用滿全部執行緒，兩部一起跑會互搶而慢 3～12 倍（12-24）
 _HAN = re.compile(r"[一-鿿]")
 
 
 def build_ocr():
     from huggingface_hub import hf_hub_download
+    import onnxruntime as ort
     from rapidocr_onnxruntime import RapidOCR
 
-    return RapidOCR(rec_model_path=hf_hub_download(REPO, REC))
+    rec = hf_hub_download(REPO, REC)
+    ocr = RapidOCR(rec_model_path=rec, intra_op_num_threads=THREADS)
+    # 12-24：這個辨識模型會算到「極小數」，處理器算這種數慢好幾倍；當成 0 之後讀字快約 3 倍，結果與信心分數完全相同
+    so = ort.SessionOptions()
+    so.intra_op_num_threads, so.log_severity_level = THREADS, 3
+    so.add_session_config_entry("session.set_denormal_as_zero", "1")
+    ocr.text_rec.session.session = ort.InferenceSession(rec, so, providers=["CPUExecutionProvider"])
+    return ocr
 
 
 def read_line(ocr, img: np.ndarray, min_score: float = 0.8) -> str:
@@ -56,6 +65,8 @@ def read_line(ocr, img: np.ndarray, min_score: float = 0.8) -> str:
         return ""
     hs = [abs(b[2][1] - b[0][1]) for b, _ in items]
     mh = max(hs)
+    if mh <= 0:  # 偶爾整框高度是 0（12-15 H0b0PC7m9yg），當作沒讀到字
+        return ""
     keep = [(b, t) for (b, t), h in zip(items, hs) if h >= mh * 0.7]
     keep.sort(key=lambda x: (round(x[0][0][1] / mh), x[0][0][0]))
     return fix("".join(t for _, t in keep))
@@ -74,10 +85,48 @@ def fix(t: str) -> str:
     return _PREFIX.sub("", t).strip()
 
 
+# 畫面上一直在跑的計數器（訂閱數 2,002,021、倒數 1:23:45）會和字幕讀成同一行（12-14，LaWrN2yjX-0）
+_COUNTER = re.compile(r"\d{1,3}(?:[,，.]\d{3}){2}|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?")
+_TAIL = re.compile(r"[,，.:：]*\d[\d,，.:：]*[^\w\s」』）)]?$")
+
+
+def drop_counter(lines: list[dict], share: float = 0.2, near: int = 8) -> list[dict]:
+    """行尾的計數器去掉。整部至少兩成的行尾有完整計數器才動手；只讀到後幾碼的，要和前後幾行的計數器接近才算，
+    句子自己的數字（「如果是486」）留著。"""
+    full = []
+    for ln in lines:
+        m = _TAIL.search(ln["text"])
+        c = _COUNTER.search(m.group()) if m else None
+        full.append(re.sub(r"\D", "", c.group()) if c else "")
+    if sum(map(bool, full)) < max(5, len(lines) * share):
+        return lines
+
+    def is_counter(i: int, tail: str) -> bool:
+        if full[i]:
+            return True
+        d = re.sub(r"\D", "", tail)
+        if re.search(r"\d[,，.:：]\d{2}", tail) or (d.startswith("0") and len(d) >= 3):
+            return True
+        for v in filter(None, full[max(0, i - near):i + near + 1]):
+            if abs(int(v[-len(d):]) - int(d)) <= 15 or (len(d) <= 2 and d in v[-3:]):
+                return True
+        return False
+
+    out: list[dict] = []
+    for i, ln in enumerate(lines):
+        m = _TAIL.search(ln["text"])
+        t = ln["text"][:m.start()] if m and is_counter(i, m.group()) else ln["text"]
+        if t != ln["text"] and out and out[-1]["text"] == t and ln["start"] - out[-1]["end"] < 0.1:
+            out[-1] = {**out[-1], "end": ln["end"]}   # 只差計數器而被拆成兩句的，接回來
+        else:
+            out.append({**ln, "text": t})
+    return out
+
+
 def clean(lines: list[dict]) -> list[dict]:
     """去掉標籤前綴；有假名的是遊戲畫面的日文（選單、實況欄），不是字幕。"""
     out = []
-    for ln in lines:
+    for ln in drop_counter(lines):
         t = fix(ln["text"])
         if _KANA.search(t) or len(_HAN.findall(t)) < 2:
             continue

@@ -117,8 +117,8 @@
 
 | 元件 | 說明 |
 |---|---|
-| `router.py` | 日文（含只夾一兩個英文單字）→ Sakura；連續三個以上英文單字或主要是英文 → Hy-MT2-1.8B（E142）；8GB 以下的顯示卡把次要模型放在處理器（`translate.other_on_cpu`，E146）；逾時自動改用另一個模型 |
-| `sakura.py` | 官方 v3 模板（歷史譯文＋術語表＋原文），溫度 0.1 |
+| `router.py` | 日文（含只夾一兩個英文單字）→ Sakura；連續三個以上英文單字或主要是英文 → Hy-MT2-1.8B（E142）；8GB 以下的顯示卡把次要模型放在處理器（`translate.other_on_cpu`，E146）；選單「省顯示卡模式」（`set_save_gpu`）即時把日文換成 `translate.save_gpu_ja`、通用模型改放處理器；逾時自動改用另一個模型 |
+| `sakura.py` | 官方 v3 模板（歷史譯文＋術語表＋原文），溫度 0.1。Sakura-1.5B 翻漏詞彙表的詞時：先把詞換成中文再翻一次；還是漏就在「！？。」切開逐小句翻（E153），比較少漏才採用 |
 | `small_model.py`（套件根目錄） | 準備 Sakura-1.5B：下載官方檔、核對、壓成 Q8、登記到 Ollama、刪暫存檔；`--list` 給安裝程式查這台電腦需要的翻譯模型 |
 | `base.py` | 通用提示詞（台灣字幕組語氣、口頭禪可省略、夾雜英文也要翻） |
 | `worker.py` | 帶前 4 句原文／譯文當前文（不放和這句相同的原文）；積壓時同語言最多 3 句合併翻；收回的句子不翻；翻譯記憶（同一句原文沿用第一次的譯文，`translate.memory_size`）預設關閉（拉低翻譯分數，E43） |
@@ -127,6 +127,8 @@
 
 - **口頭禪**（`fillers.py`）：送翻譯前去掉日文的「えー、えっと、あのー」等；翻譯後去掉獨立的「呃、嗯、那個」並把「——」改成逗號；整句都是口頭禪就不翻也不顯示。
 - **詞彙表只放這句真的出現的詞**（全部放會被亂套）。
+- **有歧義的詞只在網路用法時套用**（`base.py` 的 `glossary_for()`）：「草→笑死」「ハッピ→法被」碰到天草、ハッピーターン這種碰巧同字的就不套（E151）。
+- **標題提到的成員才加暱稱**（`translate.title_names`，成員表 `data/auto_glossary.yaml` 的 `zh`）：例如標題有桃鈴ねね才把「ねね→音音」加進翻譯詞彙表，換標題就換掉；使用者自己的詞優先（E149）。
 - 安全機制：輸出長度上限（`num_predict`）、請求逾時 45 秒。
 
 ### 5.4.1 依影片時間快取字幕（`replay.py`）
@@ -205,7 +207,7 @@
 | `config.yaml` | 使用者覆蓋（只寫要改的） | 否 |
 | `glossary.example.yaml` | 共用詞彙表範本（`terms`、`corrections`） | 是 |
 | `glossary.yaml` | 使用者詞彙表（含常看主播用語） | 否 |
-| `user_state.json` | 選單上的選擇（辨識模型） | 否 |
+| `user_state.json` | 選單上的選擇（辨識模型、省顯示卡模式） | 否 |
 
 ## 9. 資源用量
 
@@ -254,6 +256,7 @@ src/live_translator/
   replay.py        依影片時間快取字幕（往回拉時間軸時字幕一致）
   srt_log.py       SRT 紀錄
   user_state.py    記住選單選擇
+  idle.py          沒在用就關閉辨識與翻譯模型、開始聽譯時重新載入（idle.release）
   gpu.py           CUDA DLL 路徑
   tools.py         check / bench / subs 子命令
   audio/           capture.py、tab_source.py、file_source.py

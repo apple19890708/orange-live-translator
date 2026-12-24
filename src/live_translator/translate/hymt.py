@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from .base import relevant_glossary
+from .base import glossary_for, relevant_glossary
 from .names import keep_names, protect, restore
 from .ollama import OllamaTranslator
 from .postprocess import _THINK_RE, postprocess, to_traditional
@@ -137,7 +137,7 @@ class HyMTTranslator(OllamaTranslator):
             text, used = protect(text, keep_names(self.glossary))
         raw = _THINK_RE.sub("", self.chat("", self._prompt(text, context, lang))).strip()
         raw = " ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
-        out = postprocess(raw, self.opencc, self.glossary)
+        out = postprocess(raw, self.opencc, glossary_for(self.glossary, text))
         return restore(out, used) if used else out
 
     def translate_batch(self, lines: Sequence[str], context: Sequence[tuple[str, str]] = (),

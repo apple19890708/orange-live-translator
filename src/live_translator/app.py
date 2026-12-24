@@ -7,29 +7,15 @@ import time
 
 from .config import apply_corrections, glossary_hotwords, load_config, load_corrections, load_glossary
 from .events import EventBus, SubtitleEvent
+from .idle import LoadingEngine as _LoadingEngine
+from .idle import ModelSleeper
 
 
-class _LoadingEngine:
-    """切換辨識模型時的佔位：載入完成前不輸出任何字。"""
-
-    def __init__(self, lang: str):
-        self.current_lang = "ja" if lang == "auto" else lang
-        self.language = lang
-
-    def detect(self, audio):
-        return self.current_lang
-
-    def transcribe(self, *a, **k):
-        return ""
-
-    def set_language(self, lang):
-        pass
-
-
-def apply_listen_lang(translator, lang: str) -> None:
+def apply_listen_lang(translator, lang: str, load: bool = True) -> None:
     """使用者手動選聽譯語言時才換翻譯模型（不自動判斷，12-07 使用者要求）：
     英文＝只留英文模型（Sakura 立刻移出，省約 4.3GB）；日文＝只留日文模型並先載入；
-    自動＝和以前一樣以日文為主，英文模型用到才載入、用完 5 分鐘退出（E131）。"""
+    自動＝和以前一樣以日文為主，英文模型用到才載入、用完 5 分鐘退出（E131）。
+    load=False＝模型目前是關閉的（沒在用），只記住選擇、先不載入。"""
     try:
         if lang == "en":
             translator.keep_only("en")
@@ -38,7 +24,8 @@ def apply_listen_lang(translator, lang: str) -> None:
             translator.keep_only("ja")
         else:
             translator.set_main("ja")
-        translator.warmup()
+        if load:
+            translator.warmup()
     except Exception as e:  # noqa: BLE001  換模型失敗不影響字幕，下一句會自動載入
         print(f"[translate] 切換翻譯模型失敗：{e!r}")
 
@@ -214,7 +201,14 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                                       stream_t, stream_t + (cue.mend - cue.mstart), cue.lang))
 
     state = {"live": False, "capturing": False, "tab_title": "",
-             "language": cfg.asr.get("language", "auto")}
+             "language": cfg.asr.get("language", "auto"), "save_gpu": False}
+    # 上次打開了「省顯示卡模式」：在開始連線、載入模型之前就換好，平常的大模型才不會先被載入
+    if not no_overlay and translator.can_save_gpu():
+        from .user_state import load_state as _load_state
+
+        state["save_gpu"] = bool(_load_state().get("save_gpu"))
+        if state["save_gpu"]:
+            translator.set_save_gpu(True)
     notify_holder: dict = {"fn": lambda s: None}
 
     def status() -> dict:
@@ -236,8 +230,15 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             title_hw["obj"].apply(r.engine, title if on else "")  # E105：換標題就換成員名字提示詞
         if on:
             append_meta(getattr(recognizer_holder.get("r"), "recorder", None), title)
+        if sleeper is not None:
+            if not on:
+                sleeper.sleep(sleeper.grace)
+            elif screen_state["reader"] is not None and sleeper.asleep:   # 畫面翻譯中不需要辨識：停止畫面翻譯時才載入
+                screen_state["asr_unloaded"] = True
         if state["live"]:
             notify_holder["fn"]("" if on else "等待在 Chrome 擴充功能按「聽譯這個分頁」")
+        if on and sleeper is not None and screen_state["reader"] is None:
+            sleeper.wake()   # 模型關著就重新載入（會顯示「重新載入模型…」）
         win = overlay_holder.get("win")
         if win is not None and state["live"]:
             win.set_listening(on or screen_state["reader"] is not None)   # 「只在聽譯時顯示」：沒在聽譯就收起字幕視窗
@@ -307,7 +308,35 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     def switch_translate_models(lang: str) -> None:
         if screen_state["reader"] is not None:
             return   # 畫面翻譯中：翻譯模型由畫面翻譯的語言決定
-        apply_listen_lang(translator, lang)
+        apply_listen_lang(translator, lang, load=not (sleeper and sleeper.asleep))
+
+    save_gpu_lock = threading.Lock()
+
+    def on_save_gpu(on: bool) -> None:
+        """選單「省顯示卡模式」：記住選擇，在背景換模型（第一句慢幾秒），不用重開程式。"""
+        from .user_state import save_state
+
+        state["save_gpu"] = on
+        save_state(save_gpu=on)
+        threading.Thread(target=apply_save_gpu, daemon=True).start()
+
+    def apply_save_gpu() -> None:
+        with save_gpu_lock:   # 連點時排隊，每次都用最後的選擇
+            on = state["save_gpu"]
+            try:
+                ok = translator.set_save_gpu(on)
+                if (screen_state.get("lang") or state["language"]) != "en" and not (sleeper and sleeper.asleep):
+                    translator.warmup()
+                translator.unload_unused_ja()   # 切換時舊模型可能正在載入，載好後再移出一次
+            except Exception as e:  # noqa: BLE001  換模型失敗不影響字幕，下一句會自動載入
+                print(f"[translate] 省顯示卡模式切換失敗：{e!r}")
+                return
+            print(f"[translate] 省顯示卡模式：{'開' if on else '關'}，日文模型 {translator.model_for('ja')}")
+            win = overlay_holder.get("win")
+            if win is not None and on == state["save_gpu"]:
+                win.notice("省顯示卡模式：已關閉，換回平常的翻譯模型" if not on
+                           else "省顯示卡模式：已開啟" if ok
+                           else "省顯示卡模式：已開啟，但沒有下載省記憶體版的日文模型，只有英文改用處理器")
 
     def on_language(lang: str) -> None:
         changed = lang != state["language"]
@@ -323,6 +352,22 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             win.set_language(lang)
         ws.broadcast({"type": "status", **status()})
 
+    # ---- 沒在用就關閉模型 ----
+    # 只有聽分頁時：聽整台電腦的聲音（system）一直在聽譯，沒有「沒在用」的時候
+    recognizer_holder: dict = {}
+    stop_event = threading.Event()
+    screen_state: dict = {"reader": None, "last": None, "next_id": 0, "t0": time.monotonic(),
+                          "asr_unloaded": False, "paused": False}
+    idle_cfg = cfg.get("idle") or {}
+    sleeper = ModelSleeper(
+        translator, lambda: make_engine(cfg.asr.get("engine", "whisper")),
+        recognizer=lambda: recognizer_holder.get("r") if state["live"] else None,
+        listening=lambda: bool(state["capturing"]) and not stop_event.is_set(),
+        busy=lambda: ws.subs_active > 0 or screen_state["reader"] is not None or stop_event.is_set(),
+        language=lambda: state["language"], notify=lambda s: notify_holder["fn"](s),
+        lock=engine_lock, grace=float(idle_cfg.get("after_listen_sec", 60)),
+    ) if tab_source and idle_cfg.get("release", True) else None
+
     # ---- WebSocket ----
     from .server.ws import WSServer
 
@@ -332,6 +377,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                   on_shutdown=lambda: request_shutdown(), on_engine=lambda k: on_engine(k),
                   on_media_time=on_media_time if replay is not None else None,
                   on_outdated=on_outdated,
+                  on_subs_idle=(lambda finished: sleeper.sleep(0 if finished else sleeper.grace)) if sleeper else None,
                   on_overlay=lambda m: (overlay_holder["win"].set_visibility(m) if overlay_holder.get("win") else None))
     ws.start()
     bus.subscribe(ws.publish)
@@ -345,9 +391,6 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         srt_holder["logger"] = srt
         bus.subscribe(srt.on_event)
         print(f"[log] 字幕紀錄：{srt.path}")
-
-    recognizer_holder: dict = {}
-    stop_event = threading.Event()
 
     def request_shutdown() -> None:
         """OrangeLiveTranslate.exe 要求關閉：走正常流程（寫完字幕紀錄、釋放模型）。"""
@@ -369,8 +412,6 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
 
     # ---- 畫面翻譯（讀遊戲對話框上的日文，不用聽聲音）----
     screen_cfg = cfg.get("screen") or {}
-    screen_state: dict = {"reader": None, "last": None, "next_id": 0, "t0": time.monotonic(),
-                          "asr_unloaded": False, "paused": False}
 
     def screen_time() -> float:
         r = recognizer_holder.get("r")
@@ -448,6 +489,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             if screen_state["asr_unloaded"] and recognizer_holder.get("r") is not None:
                 screen_state["asr_unloaded"] = False
                 on_engine(cfg.asr.get("engine", "whisper"))   # 重新載入語音辨識
+            elif sleeper is not None and sleeper.asleep:
+                sleeper.sleep(sleeper.grace)   # 畫面翻譯前就關閉了：翻譯模型也再關掉
             if win is not None and state["live"]:
                 win.set_listening(bool(state["capturing"]) or not tab_source)
             print("[screen] 停止畫面翻譯")
@@ -530,6 +573,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             if win is not None:
                 win.set_listening(bool(state["capturing"]) or not tab_source or screen_on)
             print(f"[app] 模型就緒，聲音來源：{source.device_name}")
+            if sleeper is not None:
+                sleeper.booted()   # 載入期間影片字幕就翻完了：現在關
         except Exception as e:
             import traceback
 
@@ -646,6 +691,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     if not file and should_onboard(load_state(), _root / "logs"):
         open_onboarding()
     # 畫面翻譯：上次結束時開著，這次就接著讀同一塊區域（boot 看到就不載入語音辨識）
+    if translator.can_save_gpu():
+        win.setup_save_gpu(state["save_gpu"], on_save_gpu)
     win.on_screen = on_screen
     win.on_screen_lang = on_screen_lang
     win.show_screen_lang(screen_lang())

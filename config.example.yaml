@@ -41,7 +41,7 @@ asr:
   min_speech_ms: 300           # 太短的聲音忽略
   loud_rms: 0.05               # 大聲說話時不算停頓（激動喊叫時 VAD 常判斷錯，I16）：音量門檻；0 = 關閉。連續偵測下漏聽＋聽錯 對照組 8.6%→7.2%（E72，11-26 使用者決定採用）
   loud_min_prob: 0.05          # 配合 loud_rms：VAD 機率至少要這麼多（純音樂通常接近 0）
-  rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（量測中，E134）
+  rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（E134：中文OCR組翻譯 −0.3，12-15 使用者決定維持關閉）
   rescue_rms: 0.05             # 配合 rescue_s：多大聲才算（和 loud_rms 同單位）
   retry_sparse: false          # 定稿太稀疏（前文提示讓 Whisper 跳過句子開頭，I16）就不給前文重聽
   sparse_min_s: 5.0            # retry_sparse：句子至少幾秒才檢查
@@ -65,6 +65,8 @@ translate:
   keep_alive_other: 5m         # 其他模型（日文直播偶爾夾英文才用的 Hy-MT2 等）只留這麼久，省約 2.3GB；之後再用到時那句慢約 1 秒（E130）
   other_on_cpu: auto           # 其他模型放在處理器翻，不佔顯示記憶體：辨識＋兩個翻譯模型同時在顯示卡上要約 8.3GB，8GB 的卡放不下（E146）。
                                # auto＝顯示卡在 ja_auto.small_gpu_gb（含）以下才這樣做；true／false＝一律／不要。聽譯語言手動選「英文」時，改由英文模型用顯示卡
+  # 選單「省顯示卡模式」（玩遊戲時用）打開時，日文改用這個模型、通用（英文）模型改用處理器；不用重開程式。空白＝不換日文模型
+  save_gpu_ja: hf.co/SakuraLLM/Sakura-GalTransl-7B-v3.7:IQ4_XS   # 比高精度版 q6 少約 1.8GB
   raw_prompt: auto             # Hy-MT2 專用：auto = 1.8B 自動改用 raw 模式（Ollama 對它自動產生的對話範本是壞的，E66）
   context_sentences: 4         # 翻譯時附帶前幾句（6、8 句實測 chrF 反而較低，E65）
   partial_translate_s: 2       # 暫定譯文：一句講超過幾秒還沒講完，就先翻已聽到的部分（灰色），定稿後整句重翻蓋掉；0 = 關閉
@@ -72,6 +74,7 @@ translate:
   partial_min_chars: 8          # 暫定譯文：比上次翻的多出幾個字才再翻一次
   partial_model: ""             # 暫定譯文另用的模型（例：hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0，較快）；空白＝和定稿同一個（E109 量測中）
   title_context: true          # 把聽譯分頁的標題（直播標題）當翻譯背景給 Sakura（只放前文區，不給辨識）；chrF 對照組 39.05→39.8、中文 OCR 組 29.0→29.7、調校組持平（E95）
+  title_names: true            # 分頁標題提到 hololive 成員時，把她容易和一般詞搞混的暱稱（ねね→音音）加進翻譯詞彙表；換標題就換掉（成員表的 zh，E149）
   hymt_ja_guard: true          # Hy-MT2 翻日文時，譯文把前面幾句也翻進來（比原文長太多、或抄了前文譯文）就不帶前文重翻一次（E138）
   # 日文交給 Hy-MT2 時（8GB 顯示卡、models.ja 設成 Hy-MT2）才有作用的實驗選項，預設都關閉（E136：都沒有穩定變好）：
   # hymt_ja_title: false         # 直播標題當背景（調校組 −1.0）
@@ -138,6 +141,10 @@ screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊�
   unload_asr: true             # 畫面翻譯時釋放語音辨識模型，省約 2.9GB 顯示記憶體（停止時重新載入，約 10 秒）
   ocr_threads: 4               # 讀字最多用幾個處理器執行緒（讀字在處理器上跑）。越少越不搶遊戲的處理器、但中文晚一點出現：4 個每次讀字約慢 0.5 秒；0＝不限制（最快，但讀字那一下會用滿處理器）
   # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 kha-white/manga-ocr-base（約 450MB）
+
+idle:                          # 沒在用就關閉語音辨識和翻譯模型，把顯示記憶體讓出來（只在 audio.source: tab 時）
+  release: true                # 影片字幕翻完、又沒在聽譯時立刻全部關閉；載入新影片或開始聽譯時自動重新載入（約 10 秒，期間的聲音會補翻）。false＝一直留著
+  after_listen_sec: 60         # 停止聽譯幾秒後也關閉；這段時間內又按聽譯就不用重新載入
 
 update:
   auto: true                   # 開啟時自動更新（12-08）：有新版就下載、核對、覆蓋程式檔、補裝套件後重新開啟（不碰 config.yaml、glossary.yaml、紀錄）。只查 GitHub Releases、不送任何使用者資料；開發用的資料夾（有 .git）不會自動更新。false＝只通知

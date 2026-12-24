@@ -60,6 +60,7 @@ class _Bridge(QObject):
     visibility = Signal(str)
     update = Signal(str, str)
     screen = Signal(bool)
+    notice = Signal(str)
 
 
 def _make_icon(size: int = 64) -> QIcon:
@@ -454,6 +455,7 @@ class OverlayWindow(QWidget):
         self.bridge.language.connect(self._sync_language)
         self.bridge.quit.connect(self._quit)
         self.bridge.engine.connect(self._sync_engine)
+        self.bridge.notice.connect(self._show_notice)
         self.bridge.listening.connect(self._on_listening)
         self.bridge.visibility.connect(self._apply_visibility_mode)
         self.bridge.update.connect(self._on_update)
@@ -717,7 +719,7 @@ class OverlayWindow(QWidget):
             a.setChecked(abs(self.opacity - value) < 0.01)
             a.triggered.connect(lambda _=False, x=value: self.set_opacity(x))
         m.addSeparator()
-        for a in (self.act_source, self.act_idle, self.act_capture, self.act_through):
+        for a in (self.act_source, self.act_idle, self.act_capture, self.act_through, self.act_save_gpu):
             m.addAction(a)
         m.addSeparator()
         m.addAction("寬度恢復預設").triggered.connect(self.reset_width)
@@ -1177,6 +1179,12 @@ class OverlayWindow(QWidget):
             self.lang_group.addAction(a)
             lang_menu.addAction(a)
             self.lang_actions[code] = a
+        # 省顯示卡模式：app.py 用 setup_save_gpu 打開（有作用的電腦才顯示）
+        self.on_save_gpu: Callable[[bool], None] | None = None
+        self.act_save_gpu = QAction("省顯示卡模式（玩遊戲時用）", self, checkable=True)
+        self.act_save_gpu.setVisible(False)
+        self.act_save_gpu.toggled.connect(lambda on: self.on_save_gpu and self.on_save_gpu(on))
+        self.menu.addAction(self.act_save_gpu)
         # 辨識模型選單：12-09 使用者要求拿掉 anime-whisper（動畫腔）後只剩 Whisper，不再顯示選單
         #（config 的 asr.engine 仍可指定其他引擎，給開發測試用）
         self.engine_actions: dict[str, QAction] = {}
@@ -1262,6 +1270,21 @@ class OverlayWindow(QWidget):
     def _message_clicked(self) -> None:
         if self._balloon == "update":
             self._open_update()
+
+    # ---- 省顯示卡模式 ----
+    def setup_save_gpu(self, on: bool, callback: Callable[[bool], None]) -> None:
+        """顯示「省顯示卡模式」選項；on＝上次的選擇（只打勾，不觸發切換）。"""
+        self.act_save_gpu.setChecked(on)
+        self.act_save_gpu.setVisible(True)
+        self.on_save_gpu = callback
+
+    def notice(self, text: str) -> None:
+        """執行緒安全：右下角跳出短通知。"""
+        self.bridge.notice.emit(text)
+
+    def _show_notice(self, text: str) -> None:
+        self._balloon = "notice"
+        self.tray.showMessage("Orange Live Translate", text, QSystemTrayIcon.Information, 4000)
 
     # ---- 辨識模型 ----
     def set_engine(self, kind: str) -> None:

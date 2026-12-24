@@ -3,7 +3,8 @@
   .venv\\Scripts\\python.exe tuning\\nightly\\preflight.py
 
 結束碼：0 = 可以用顯示卡；2 = 使用者的程式正在用（不要跑評測）；3 = Ollama 沒開（不要跑翻譯評測）；
-4 = 不在執行期間或已暫停；5 = 另一個對話正在跑夜間工作（LOCK 檔 3 小時內更新過）。
+4 = 不在執行期間或已暫停；5 = 另一個對話正在跑夜間工作（LOCK 檔 3 小時內更新過）；
+6 = 平日自動觸發但今天已經跑完，或太晚觸發（18:00 以後）。
 """
 from __future__ import annotations
 
@@ -20,24 +21,49 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "logs"
-# 12-09 起改成使用者呼叫才開始（不再每晚自動跑），所以沒有試跑期限。
-# 這次做到幾點：tuning/nightly/END_AT（例：2026-12-10 07:00，使用者說「做到幾點」時寫入）；
-# 沒有這個檔案、或時間已經過了 → 開始後 8 小時。收尾時刪掉 END_AT。
+# 12-20 使用者決定：週一到週五 07:00～19:00 自動跑（排程每小時觸發一次，比較晚開電腦就從開機後開始）。
+# 這次做到幾點：
+#   1. tuning/nightly/END_AT（例：2026-12-10 07:00，使用者說「做到幾點」時由對話寫入）
+#   2. 沒有 END_AT、平日 18:00 前開始 → 當天 19:00（DAY_END）
+#   3. 其他（例：週末使用者按 Run now）→ 開始後 8 小時
+# 收尾時刪掉 END_AT。
 RUN_HOURS = 8
+DAY_END = 19          # 平日自動跑的結束時刻
+DAY_LAST_START = 18   # 這個時刻以後開始的平日自動跑，剩不到一小時，不做
+
+
+def manual_end(now: datetime) -> datetime | None:
+    f = ROOT / "tuning" / "nightly" / "END_AT"
+    try:
+        t = datetime.strptime(f.read_text(encoding="utf-8").strip(), "%Y-%m-%d %H:%M")
+        return t if t > now else None
+    except (OSError, ValueError):
+        return None
+
+
+def weekday_auto(now: datetime) -> bool:
+    """平日白天的自動跑（沒有 END_AT 時）。"""
+    return now.weekday() < 5 and now.hour < DAY_LAST_START
 
 
 def end_time(now: datetime | None = None) -> datetime:
     from datetime import timedelta
 
     now = now or datetime.now()
-    f = ROOT / "tuning" / "nightly" / "END_AT"
-    try:
-        t = datetime.strptime(f.read_text(encoding="utf-8").strip(), "%Y-%m-%d %H:%M")
-        if t > now:
-            return t
-    except (OSError, ValueError):
-        pass
+    t = manual_end(now)
+    if t:
+        return t
+    if weekday_auto(now):
+        return now.replace(hour=DAY_END, minute=0, second=0, microsecond=0)
     return now + timedelta(hours=RUN_HOURS)
+
+
+def done_today(now: datetime | None = None) -> bool:
+    """沒有 END_AT 的自動觸發：今天已經寫過早報（跑完了）就不再跑。使用者指定時間的不受影響。"""
+    now = now or datetime.now()
+    if manual_end(now):
+        return False
+    return (ROOT / "tuning" / "reports" / f"nightly-{now:%Y%m%d}.md").exists()
 
 
 def pid_alive(pid: int) -> bool:
@@ -144,6 +170,13 @@ def main() -> int:
     if out["另一個對話在跑"]:
         print("→ 另一個對話正在跑夜間工作（tuning/nightly/LOCK）：不要跑評測")
         return 5
+    now = datetime.now()
+    if done_today(now):
+        print("→ 今天已經跑完（有今天的早報）：不要做事，直接結束")
+        return 6
+    if not manual_end(now) and now.weekday() < 5 and DAY_LAST_START <= now.hour < DAY_END:
+        print(f"→ 平日 {DAY_LAST_START}:00 以後才觸發，到 {DAY_END}:00 不到一小時：不要做事，直接結束")
+        return 6
     if in_use:
         print("→ 使用者的程式正在用：不要跑用顯示卡的評測")
         return 2

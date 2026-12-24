@@ -59,10 +59,74 @@ _ROMAJI = re.compile(r"(?:(?:[kgsztdnhbpmrfj]|sh|ch|ts|ky|gy|ny|hy|my|ry|by|py)?
 
 
 def leftover_romaji(target: str, source: str) -> bool:
-    """原文沒有英文字母，譯文卻冒出日文音節拼成的小寫羅馬字。"""
-    if _LATIN_ANY.search(source or ""):
-        return False
-    return any(len(w) >= 4 and w.islower() and _ROMAJI.fullmatch(w) for w in _LATIN_WORD.findall(target or ""))
+    """譯文冒出原文沒有的、日文音節拼成的小寫羅馬字（原文別處有英文也要查：「ますー。Amazon等で…」→ masu，E210）。"""
+    src = (source or "").lower()
+    return any(len(w) >= 4 and w.islower() and w not in src and _ROMAJI.fullmatch(w)
+               for w in _LATIN_WORD.findall(target or ""))
+
+
+_HANGUL = re.compile(r"[가-힣ᄀ-ᇿㄱ-ㆎ]")
+
+
+def leftover_hangul(target: str, source: str) -> bool:
+    """原文沒有韓文，譯文卻冒出韓文字母（ディテイク → 「디테이크」，E195）。"""
+    return bool(_HANGUL.search(target or "")) and not _HANGUL.search(source or "")
+
+
+_ZH_DIGIT = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"〇": 0, "兩": 2, "倆": 2, "两": 2}
+_ZH_UNIT = {"十": 10, "百": 100, "千": 1000}
+_ZH_NUM = re.compile("[零〇一二兩两倆三四五六七八九十百千]+")
+_NUM = re.compile(r"(?<![A-Za-z\d.])\d+(?:\.\d+)?")
+
+
+def _zh_number(m: "re.Match[str]") -> str:
+    s = m.group()
+    if not any(c in _ZH_UNIT for c in s):
+        return "".join(str(_ZH_DIGIT[c]) for c in s)
+    total = cur = 0
+    for c in s:
+        if c in _ZH_DIGIT:
+            cur = _ZH_DIGIT[c]
+        else:
+            total, cur = total + (cur or 1) * _ZH_UNIT[c], 0
+    return str(total + cur)
+
+
+def _core(n: str) -> str:
+    """比對用：去掉小數點與前後的 0（「2万5000」可以譯成「2.5萬」）。"""
+    return n.replace(".", "").strip("0")
+
+
+def wrong_numbers(target: str, source: str) -> list[str]:
+    """原文有、譯文卻找不到的數字（「40%オフ」→「打8折」、「4.0」→「5.0」，E198）。寧可漏抓，不要誤抓：
+    1、0、「2、3人」這種概數、英文字後面的數字不檢查；24 小時制、折扣、國字數字都算對。"""
+    src = unicodedata.normalize("NFKC", source or "").replace(",", "")
+    src = re.sub(r"\d+(?:[、~〜\-]\d+)+", " ", src)
+    nums = [m for m in _NUM.finditer(src) if _core(m.group()) not in ("", "1")]
+    if not nums:
+        return []
+    raw = unicodedata.normalize("NFKC", target or "").replace(",", "")
+    have = [_core(x) for x in re.findall(r"\d+(?:\.\d+)?", raw)]
+    have += [_core(x) for x in re.findall(r"\d+(?:\.\d+)?", _ZH_NUM.sub(_zh_number, raw))]
+    missing = []
+    for m in nums:
+        n, after = m.group(), src[m.end():m.end() + 5]
+        ok = {_core(n)}
+        if "." not in n:
+            v = int(n)
+            if after.startswith("時") and 12 < v <= 24:
+                ok.add(_core(str(v - 12)))
+            if after.startswith("%") and 0 < v < 100:
+                ok.add(_core(str(100 - v)))    # 40%オフ → 6 折
+            if after.startswith("割") and 0 < v < 10:
+                ok.add(_core(str(10 - v)))     # 3割引 → 7 折
+            if (v == 30 and after.startswith("分")) or v == 50:
+                ok.add("半")
+            if v == 2:
+                ok |= {"雙", "又", "再"}
+        if not any((o in raw) if not o.isdigit() else any(o in h for h in have) for o in ok if o):
+            missing.append(n)
+    return missing
 
 
 def problems(target: str, source: str, context: Sequence[tuple[str, str]] = (),
@@ -77,4 +141,6 @@ def problems(target: str, source: str, context: Sequence[tuple[str, str]] = (),
         out.append("kana")
     if leftover_romaji(target, source):
         out.append("romaji")
+    if leftover_hangul(target, source):
+        out.append("hangul")
     return out
