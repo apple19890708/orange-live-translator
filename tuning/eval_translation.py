@@ -39,17 +39,67 @@ NEWTALENT_EN = HERE / "benchmark" / "newtalent_en"   # 英文新人組：中英�
 NEWTALENT = HERE / "benchmark" / "newtalent"   # 新人組：ホロライブ速報的人工 CC（日文＋繁中；繁中疑似由日文機器翻譯，只做相對比較；12-07）
 _TP = HERE / "benchmark" / "stream_titles.json"
 TITLES = json.loads(_TP.read_text(encoding="utf-8")) if _TP.exists() else {}
-_DROP = re.compile(r"[\s，。！？、…～~「」『』《》（）()!?,.\-—:：;；\"'“”‘’]")
+# 零寬字元（U+200B～200F、2060、FEFF）也拿掉：新人組的中文答案每句都夾 U+200B，看不見卻會被算成字（12-18 E155）
+_DROP = re.compile(r"[\s​-‏⁠﻿，。！？、…～~「」『』《》（）()!?,.\-—:：;；\"'“”‘’]")
+
+
+# 中文剪輯 OCR 從日文字型讀到的日本字形（眞 426 次、説、産、畵）換成台灣字形，不然譯文的「真」永遠對不上（12-18 E165）
+# 答案夾簡體字時，OpenCC s2t 會轉成我們不用的異體字（这里→這裏 140 次、拉面→拉麪 32 次、因爲 21 次），也換成台灣寫法（12-22 E192）
+_JP_GLYPH = str.maketrans({"眞": "真", "説": "說", "産": "產", "畵": "畫",
+                           "裏": "裡", "爲": "為", "麪": "麵", "衆": "眾", "凈": "淨", "鎚": "錘"})
+
+
+# 中文剪輯 OCR 的固定錯字與漏字（12-22 E180）：這些寫法不是中文詞，所有譯文報告都是 0 次，還原不會影響我們的譯文
+_OCR_FIX = [(re.compile(a), b) for a, b in (
+    ("屬害", "厲害"), ("波雨卡", "波爾卡"), ("[像傢]夥", "傢伙"), ("懷唸", "懷念"), ("攻擎", "攻擊"), ("匾吐", "嘔吐"), ("靜罔", "靜岡"), ("宣傅", "宣傳"),
+    ("特種部除", "特種部隊"), ("除伍", "隊伍"), ("麼[磨座]", "麼"), ("因寫", "因為"), ("會會", "會不會"),
+    ("不樣", "不一樣"), ("第次", "第一次"), ("(?<=[混拌黏都直])在起(?![來床點身])", "在一起"), ("這想(?!法|像|起)", "這麼想"),
+    ("怎(?=辦|回事|了)", "怎麼"), ("順帶提", "順帶一提"))]
 
 
 def norm(t: str) -> str:
-    t = to_traditional(t, "s2t").replace("臺", "台")
+    t = to_traditional(t, "s2t").replace("臺", "台").translate(_JP_GLYPH)
+    for rx, to in _OCR_FIX:
+        t = rx.sub(to, t)
     return _DROP.sub("", t).lower()
 
 
-def chrf(hyp: str, ref: str, n: int = 4, beta: float = 2.0) -> float:
-    """字元 n-gram（1～n）的平均精確率與召回率，再取 F-beta。"""
+# 新人組的中文 CC 是上傳者用「暱稱→全名」自動取代做的，誤傷了一般字（E188，和日文 CC 逐行比對過）：
+# かっこよく→博衣小夜璃、すいません→星街彗星、わし→儒烏風亭螺鈿、フブさん→白上吹雪（這個是真的在叫人，不動）
+_NEWTALENT_FIX = (("博衣小夜璃", ""), ("星街彗星", ""), ("儒烏風亭螺鈿", "我"))
+
+
+def fix_ref(text: str, group: str) -> str:
+    if group == "newtalent":
+        for bad, to in _NEWTALENT_FIX:
+            text = text.replace(bad, to)
+    return text
+
+
+# 中文剪輯 OCR 的字典沒有、讀到就整個漏掉的字（12-23 E196）：我們的譯文常用（說 888 次、讓 206 次），OCR 答案幾乎 0 次，
+# 但人工 CC（調校組、對照組、新人組）用得一樣多，所以不是用詞不同。OCR 組評分時兩邊都拿掉，才不會變成「少用這些字分數就高」
+_OCR_GROUPS = ("zh", "zh_ocr")
+_OCR_MISSING = str.maketrans("", "", "說邊讓欸戲聽從畢衝誰絕敵幾戰認嚇夠論囉並壞稱厭棄臉討獎讚鬆砰鬥奧閒積曾採謂驚練駛彎蜜嘰擇擺擬亂咩滅淺議揮襪桿盡罵潔羽爛羞"
+                              "菈俁嚐蟲獵騙昴擾傑嶺蘋奮臘襲")
+# 只修 OCR 答案那一邊的錯字、漏字（E196；譯文偶爾真的會寫「寫什麼」，所以不放進 norm）
+_OCR_REF_FIX = [(re.compile(a), b) for a, b in (
+    ("(?<=[好很])害(?![怕羞臊])", "厲害"), ("(?<![引誘爆])發成", "變成"), ("雨(?=[個位人]|百萬人)", "兩"), ("怎呢", "怎麼呢"),
+    ("(?<!預)告我(?!們一起)", "告訴我"), ("第名", "第一名"), ("寫什麼", "為什麼"), ("寫止", "為止"))]
+
+
+def norm_pair(hyp: str, ref: str, group: str = "") -> tuple[str, str]:
+    """評分前的整理；OCR 組另外處理讀不出來的字。"""
     hyp, ref = norm(hyp), norm(ref)
+    if group in _OCR_GROUPS:
+        for rx, to in _OCR_REF_FIX:
+            ref = rx.sub(to, ref)
+        hyp, ref = hyp.translate(_OCR_MISSING), ref.translate(_OCR_MISSING)
+    return hyp, ref
+
+
+def chrf(hyp: str, ref: str, n: int = 4, beta: float = 2.0, group: str = "") -> float:
+    """字元 n-gram（1～n）的平均精確率與召回率，再取 F-beta。group：答案所屬的組別（資料夾名稱）。"""
+    hyp, ref = norm_pair(hyp, ref, group)
     ps, rs = [], []
     for k in range(1, n + 1):
         h = Counter(hyp[i:i + k] for i in range(len(hyp) - k + 1))
@@ -117,6 +167,7 @@ def load_cached_finals(key: str):
     if not f.exists():
         return None
     try:
+        f.touch()  # 用過的算最新，清理時先刪很久沒用的（12-24：還在用的曾被當成最舊的刪掉）
         return pickle.loads(f.read_bytes())
     except Exception:  # noqa: BLE001 — 壞掉的快取就重算
         return None
@@ -190,6 +241,7 @@ def main() -> None:
     for p in items:
         vid = p.name.split(".")[0]
         refs = json.loads(p.read_text(encoding="utf-8"))
+        refs = [{**r, "text": fix_ref(r["text"], p.parent.name)} for r in refs]
         audio = load_audio(str(p.with_name(f"{vid}.pcm")))
         added = []
         if thw is not None:
@@ -205,13 +257,18 @@ def main() -> None:
             print(f"{vid} 使用辨識快取", flush=True)
         # 原始直播標題（模擬分頁標題；只有 translate.title_context 開啟時才會用到，B2）
         translator.set_topic(TITLES.get(vid, ""))
+        # 標題提到的成員暱稱（translate.title_names，E149）：和辨識提示詞一樣，沒有原始標題就用影片標題
+        translator.set_title_names(bench_title(p.with_name(f"{vid}.pcm")))
+        inner = getattr(translator, "by_lang", {}).get("ja", translator)
+        nick = {k: v for k, v in inner.glossary.items() if k not in glossary}
+        print(f"{vid} 標題暱稱：{nick or '（無）'}", flush=True)
         # 只比較人工字幕有涵蓋的時段（影片裡唱歌、沒上字幕的段落不算）
         finals = [e for e in finals if any(e.start < r["end"] + 1.5 and e.end > r["start"] - 1.5 for r in refs)]
         pairs = translate(finals, translator, cfg)
         ours = "".join(t for _, t in pairs)
-        score = chrf(ours, "".join(r["text"] for r in refs))
+        score = chrf(ours, "".join(r["text"] for r in refs), group=p.parent.name)
         rows.append((vid, score, len(refs), len(pairs), p.parent.name))
-        dump[vid] = {"group": p.parent.name, "ours": [t for _, t in pairs], "refs": [r["text"] for r in refs]}
+        dump[vid] = {"group": p.parent.name, "ours": [t for _, t in pairs], "src": [e.source for e, _ in pairs], "refs": [r["text"] for r in refs]}
         print(f"{vid} chrF {score:.1f}" + (f"　重翻上一句 {LOOKAHEAD_STATS}" if cfg.translate.get("lookahead_gap_s") else ""), flush=True)
         details += [f"## {vid}　chrF {score:.1f}", "", "| 時間 | 人工字幕 | 我們的譯文 | 我們聽到的原文 |", "|---|---|---|---|"]
         for r in refs:  # 依時間把我們的句子對到人工字幕

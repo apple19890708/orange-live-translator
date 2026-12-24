@@ -91,7 +91,7 @@ def main() -> None:
         for _ in translate_cues(cues, translator, lang="ja"):
             pass
         ours = "".join(c.target for c in cues)
-        score = chrf(ours, "".join(r["text"] for r in refs))
+        score = chrf(ours, "".join(r["text"] for r in refs), group=p.parent.name)
         rows.append((vid, score, len(refs), len(cues), p.parent.name, "自動" if is_auto else "官方"))
         print(f"{vid} chrF {score:.1f}（{'自動' if is_auto else '官方'}字幕）", flush=True)
         details += [f"## {vid}　chrF {score:.1f}", "", "| 時間 | 人工字幕 | 字幕翻譯 | YouTube 日文字幕 |", "|---|---|---|---|"]

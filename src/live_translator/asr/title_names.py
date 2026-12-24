@@ -10,6 +10,8 @@
       獅白ぼたん:                     # 日文全名（一定會當提示詞）
         match: [獅白牡丹, ししろん]    # 標題裡出現這些字也算（中文名、暱稱）
         hotwords: [ぼたん, ししろん]   # 另外加的提示詞（暱稱）
+      桃鈴ねね:
+        zh: {ねね: 音音}              # 只在標題提到她時才加進「翻譯」詞彙表的暱稱（和一般詞重疊，不能一律加，E149）
 
 設定 `asr.title_hotwords: false` 可以關掉。
 """
@@ -36,18 +38,31 @@ def load_members(auto: str | Path | bool | None) -> dict[str, dict]:
     for name, v in (data.get("members") or {}).items():
         v = v or {}
         out[str(name)] = {"match": [str(x) for x in v.get("match") or []],
-                          "hotwords": [str(x) for x in v.get("hotwords") or []]}
+                          "hotwords": [str(x) for x in v.get("hotwords") or []],
+                          "zh": {str(k): str(z) for k, z in (v.get("zh") or {}).items()}}
+    return out
+
+
+def title_members(title: str, members: dict[str, dict]) -> list[str]:
+    """標題提到哪些成員（日文全名）。"""
+    if not title:
+        return []
+    return [n for n, v in members.items() if any(k and k in title for k in [n, *v.get("match", [])])]
+
+
+def title_glossary(title: str, members: dict[str, dict]) -> dict[str, str]:
+    """標題提到的成員 → 要加進翻譯詞彙表的暱稱（E149，`translate.title_names`）。"""
+    out: dict[str, str] = {}
+    for name in title_members(title, members):
+        out.update(members[name].get("zh") or {})
     return out
 
 
 def title_hotwords(title: str, members: dict[str, dict]) -> list[str]:
     """標題提到的成員 → 要加的日文提示詞（全名＋暱稱，不重複）。"""
-    if not title or not members:
-        return []
     words: list[str] = []
-    for name, v in members.items():
-        if any(k and k in title for k in [name, *v.get("match", [])]):
-            words += [name, *v.get("hotwords", [])]
+    for name in title_members(title, members):
+        words += [name, *members[name].get("hotwords", [])]
     return list(dict.fromkeys(words))
 
 

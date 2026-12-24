@@ -99,7 +99,7 @@ def test_only_relevant_glossary_in_prompt():
     tr.translate("たくさんありがとう")
     assert "草->" not in tr.prompts[-1] and "スパチャ->" not in tr.prompts[-1]
     tr.translate("スパチャありがとう")
-    assert "スパチャ->超级留言" in tr.prompts[-1] and "草->" not in tr.prompts[-1]
+    assert "スパチャ->超级留言" in tr.prompts[1] and "草->" not in tr.prompts[1]
 
 
 def test_leaked_prompt_prefix_removed():
@@ -403,7 +403,7 @@ def test_tw_fix_dalouandou():
     from live_translator.translate.postprocess import postprocess
 
     # OpenCC 把「大乱斗的」斷成「斗的」→「大亂斗的」（I23）
-    assert postprocess("要是我戴上明星大乱斗的手柄", "s2twp", {}) == "要是我戴上明星大亂鬥的手柄"
+    assert postprocess("要是我戴上明星大乱斗的手柄", "s2twp", {}) == "要是我戴上明星大亂鬥的手把"
     assert postprocess("北斗七星", "s2twp", {}) == "北斗七星"
 
 
@@ -793,6 +793,20 @@ def test_sakura_small_uses_official_prompt_and_guard(monkeypatch):
     assert tr.translate(long_src, ctx) == "來看演唱會的人請多關照"
     monkeypatch.setattr(tr, "chat_messages", lambda m, options=None: "没有专辑" if "专辑は" in m[-1]["content"] else "没有相簿")
     assert tr.translate("アルバムはない") == "沒有專輯"
+
+    # 換成中文還是漏（長句黏在一起理解，C20）→ 在句末標點切開逐小句翻（E153）
+    tr.glossary = {"パチパチ": "拍手"}
+
+    def clause(m, options=None):
+        src = m[-1]["content"]
+        if "ありがとう" in src and "贈呈" in src:
+            return "谢谢你送我人骨！要送人骨吗？"
+        return "谢谢你拍手了！" if "ありがとう" in src else "要送人骨吗？"
+
+    monkeypatch.setattr(tr, "chat_messages", clause)
+    assert tr.translate("本日も人骨パチパチありがとう!人骨の贈呈ね!") == "謝謝你拍手了！要送人骨嗎？"
+    monkeypatch.setattr(tr, "chat_messages", lambda m, options=None: "没有啪啪")
+    assert tr.translate("パチパチない") == "沒有啪啪"  # 只有一小句：不切
 
 
 def test_small_model_prepare_cleans_up(tmp_path, monkeypatch):
@@ -2983,6 +2997,32 @@ def test_preflight_recognizes_our_process():
     assert m.looks_like_app("python.exe|") and m.looks_like_app("")   # 讀不到就保守當成是
 
 
+def test_preflight_weekday_schedule(tmp_path, monkeypatch):
+    """12-20：平日沒有 END_AT 就做到當天 19:00；今天已有早報或 18:00 後才觸發就不跑；END_AT 優先。"""
+    import importlib.util
+    from datetime import datetime
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parents[1] / "tuning" / "nightly" / "preflight.py"
+    spec = importlib.util.spec_from_file_location("preflight_under_test2", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    (tmp_path / "tuning" / "nightly").mkdir(parents=True)
+    (tmp_path / "tuning" / "reports").mkdir(parents=True)
+    monkeypatch.setattr(m, "ROOT", tmp_path)
+
+    mon = datetime(2026, 12, 21, 9, 20)    # 週一
+    sat = datetime(2026, 12, 19, 9, 20)    # 週六
+    assert m.end_time(mon) == datetime(2026, 12, 21, 19, 0)
+    assert m.end_time(sat) == datetime(2026, 12, 19, 17, 20)    # 週末：開始後 8 小時
+    assert not m.done_today(mon)
+    (tmp_path / "tuning" / "reports" / "nightly-20261221.md").write_text("x", encoding="utf-8")
+    assert m.done_today(mon)
+    (tmp_path / "tuning" / "nightly" / "END_AT").write_text("2026-12-21 21:00", encoding="utf-8")
+    assert not m.done_today(mon)                                 # 使用者指定時間：照跑
+    assert m.end_time(mon) == datetime(2026, 12, 21, 21, 0)
+    assert not m.weekday_auto(datetime(2026, 12, 21, 18, 5))
+
 def test_tw_wording_e148():
     """E148：想象→想像、賬→帳、谷歌→Google、精華里→精華裡、“”→「」；跨詞、地名、單位不動。"""
     from live_translator.translate.fillers import live_wording
@@ -2996,3 +3036,663 @@ def test_tw_wording_e148():
     assert fix_tw_terms("說“不錯喔”") == "說「不錯喔」"
     assert live_wording("", "吶，咱們走吧，咱餓了") == "欸，我們走吧，我餓了"
     assert live_wording("", "大聲吶喊") == "大聲吶喊"
+
+
+def test_title_names_add_nicknames_to_translation_glossary(tmp_path):
+    """標題提到的成員才加暱稱（E149）；換標題拿掉；使用者的詞彙表優先；共用的詞彙表不會被改到。"""
+    from live_translator.translate.base import build_translator
+
+    f = tmp_path / "auto.yaml"
+    f.write_text(chr(10).join(["members:", "  桃鈴ねね: {match: [桃鈴音音], hotwords: [ねね], zh: {ねね: 音音}}",
+                               "  熱千めら: {match: [], zh: {めら: 梅拉}}", "  水宮枢: {match: [水宮樞]}"]), encoding="utf-8")
+    g = {"めら": "使用者寫法"}
+    cfg = {"provider": "ollama", "model": "hy-mt", "models": {"ja": "sakura"}, "auto_glossary": str(f)}
+    t = build_translator(cfg, g)
+    inner = t.by_lang["ja"]
+    t.set_topic("音音擔憂分數差距【獅白牡丹/桃鈴音音/水宮樞】 - YouTube")
+    assert t.glossary["ねね"] == inner.glossary["ねね"] == "音音" and "ねね->音音" in inner._glossary_lines(["ねねの番"])
+    t.set_topic("雑談【ホロライブ/熱千めら】")
+    assert inner.glossary == {"めら": "使用者寫法"}
+    t.set_topic("")
+    assert inner.glossary == g == {"めら": "使用者寫法"}
+    t.set_title_names("【桃鈴ねね】")          # 評測工具直接呼叫這個，也要傳到裡面的模型
+    assert inner.glossary["ねね"] == t.default.glossary["ねね"] == "音音"
+    t.set_title_names("")
+    assert inner.glossary == g
+    off = build_translator({**cfg, "title_names": False}, g)
+    off.set_topic("【桃鈴ねね】")
+    assert "ねね" not in off.by_lang["ja"].glossary
+
+
+def test_builtin_title_names_not_in_always_on_glossary():
+    """成員表的 zh 只放「不能一律加」的暱稱：一律加的詞彙表裡已經有的就不用重複。"""
+    from live_translator.asr.title_names import load_members
+    from live_translator.config import load_glossary
+
+    g = load_glossary(None, "data/auto_glossary.yaml")
+    zh = {k: v for m in load_members("data/auto_glossary.yaml").values() for k, v in m["zh"].items()}
+    assert zh["ねね"] == "音音" and not set(zh) & set(g)
+    assert not {"こより", "はじめ", "ルイ"} & set(zh)
+
+
+def test_make_zh_ref_drops_screen_counter():
+    """中文參考稿：畫面上的訂閱數、倒數計時讀進字幕行尾時自動去掉；句子自己的數字、一般影片不動（12-15）。"""
+    import sys
+    from live_translator.config import ROOT
+    sys.path.insert(0, str(ROOT / "tuning" / "ocr_ref"))
+    from make_zh_ref import drop_counter
+
+    mk = lambda texts: [{"start": float(i), "end": i + 1.0, "text": t} for i, t in enumerate(texts)]
+    run = lambda texts: [x["text"] for x in drop_counter(mk(texts))]
+    assert run(["恭喜兩百萬訂閱！2,002,021", "最棒了！2,002,023", "超爽的！2,024", "但如果是486", "因為我們吵架了",
+                "新的東西啊6%", "現在的心情，022", "一步一步來2,002,067", "一步一步來2,002,069", "不過2,002,07!", "恭喜喔2,002,088"]) == [
+        "恭喜兩百萬訂閱！", "最棒了！", "超爽的！", "但如果是486", "因為我們吵架了",
+        "新的東西啊", "現在的心情", "一步一步來", "不過", "恭喜喔"]
+    merged = drop_counter(mk(["好1:20:33", "好1:20:32", "快點1:20:31", "來了1:20:30", "結束1:20:29"]))
+    assert [x["text"] for x in merged] == ["好", "快點", "來了", "結束"] and merged[0]["end"] == 2.0
+    plain = ["我花了2,000,000圓", "今年是2026", "需要9小時", "對啊", "好喔", "真的", "然後", "我也是", "哈哈", "再見"]
+    assert run(plain) == plain
+
+
+def test_glossary_slang_only_when_slang():
+    """「草→笑死」只用在口頭用語；天草、真的草不能被換掉。「ハッピ→法被」不能誤中ハッピー（E151）。"""
+    from live_translator.translate.base import glossary_for, relevant_glossary
+    from live_translator.translate.sakura import SakuraTranslator
+
+    g = {"草": "笑死", "ハッピ": "法被", "配信": "直播"}
+    for t in ["家建てんの大変で草", "言われてて草! え、でも", "草、なんでそこで死ぬの？", "めっちゃ草w", "草生える"]:
+        assert relevant_glossary(g, [t]).get("草") == "笑死", t
+    for t in ["天草市。", "煙草でも、", "浅草にある", "大量の草が生え始めた", "草って食えるんだよ", "草です。", "庭の草。"]:
+        assert "草" not in relevant_glossary(g, [t]) and glossary_for(g, t)["配信"] == "直播", t
+    for t in ["ハッピーターンは米", "ハッピーバースデー", "ハッピーエンドの先まで"]:
+        assert "ハッピ" not in relevant_glossary(g, [t]), t
+    for t in ["ハッピ欲しい", "発売したハッピの", "ハッピーの再販", "ハッピー欲しい"]:
+        assert relevant_glossary(g, [t]) == {"ハッピ": "法被"}, t
+
+    class Fake(SakuraTranslator):
+        def __init__(self, out):
+            super().__init__({"model": "sakura", "base_url": "http://127.0.0.1:1", "opencc": "s2twp"}, g)
+            self.out = out
+
+        def chat(self, system, user):
+            return self.out
+
+    assert Fake("从天草开始").translate("天草から") == "從天草開始"      # 以前會變成「從天笑死開始」
+    assert Fake("盖房子真辛苦草").translate("家建てんの大変で草") == "蓋房子真辛苦笑死"
+    assert Fake("天草\n真好笑草").translate_batch(["天草", "大変で草"]) == ["天草", "真好笑笑死"]
+
+
+def test_make_zh_ref_zero_height_box():
+    """中文參考稿：OCR 偶爾回傳高度 0 的字框，不能除以零（12-15 H0b0PC7m9yg）。"""
+    import sys
+    import numpy as np
+    from live_translator.config import ROOT
+    sys.path.insert(0, str(ROOT / "tuning" / "ocr_ref"))
+    from make_zh_ref import read_line
+
+    flat = lambda img: ([([[0, 5], [10, 5], [10, 5], [0, 5]], "字", 0.9)], None)
+    assert read_line(flat, np.zeros((4, 4))) == ""
+
+
+def test_chrf_ignores_zero_width():
+    """評分：答案裡看不見的零寬字元（新人組每句都有 U+200B）不能算成字（12-18 E155）。"""
+    import sys as _sys
+    from pathlib import Path
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    from eval_translation import chrf
+
+    assert chrf("今天也謝謝大家", "​今天也​謝謝大家﻿") == chrf("今天也謝謝大家", "今天也謝謝大家")
+
+
+def test_tw_fix_marine_name():
+    """OpenCC 把「宝钟」轉成姓氏的「鍾」；寶鐘瑪琳的「鐘」要修回來（12-18 E160）。"""
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("寶鍾瑪琳～！寶鍾海盜團的船長") == "寶鐘瑪琳～！寶鐘海盜團的船長"
+    assert fix_tw_terms("時鐘、鍾先生") == "時鐘、鍾先生"
+    # 「欧拉」被當成數學家轉成「尤拉」、「阿夸」轉成「阿誇」
+    assert fix_tw_terms("要是對拉尤拉前輩，尤拉尤拉！和阿誇一起") == "要是對拉歐拉前輩，歐拉歐拉！和阿夸一起"
+    assert fix_tw_terms("尤拉公式也太誇張，謝謝誇獎") == "尤拉公式也太誇張，謝謝誇獎"
+    assert fix_tw_terms("看電線杆就知道，在水俁開面店的老闆") == "看電線桿就知道，在水俁開麵店的老闆"
+    assert fix_tw_terms("吃烏冬麵，玩彈珠檯") == "吃烏龍麵，玩彈珠台"
+    assert fix_tw_terms("大姐頭擠了蛋黃醬給姐姐，小姐") == "大姊頭擠了美乃滋給姊姊，小姐"
+    assert fix_tw_terms("業餘水平？這種高水平的對決") == "業餘水準？這種高水準的對決"
+    assert fix_tw_terms("以新人的身份出席") == "以新人的身分出席"
+    assert fix_tw_terms("我非常喜歡錶情包，看手錶") == "我非常喜歡表情包，看手錶"
+    assert fix_tw_terms("學姐在網上說去桑拿，球掛在球網上") == "學姊在網路上說去三溫暖，球掛在球網上"
+    assert fix_tw_terms("接龍游戲不氪金，開空調叫外賣") == "接龍遊戲不課金，開冷氣叫外送"
+    assert fix_tw_terms("看著水平線，保持水平，的水平移動") == "看著水平線，保持水平，的水平移動"
+
+
+def test_chrf_jp_glyph():
+    """評分：OCR 讀到的日本字形（眞、説）和台灣字形算同一個字（12-18 E165）。"""
+    import sys as _sys
+    from pathlib import Path
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    from eval_translation import chrf
+
+    assert chrf("真的很好說", "眞的很好説") == chrf("真的很好說", "真的很好說")
+
+
+def test_twphrases_keep_daily_words():
+    """12-22 E174：OpenCC 台灣用詞表的電腦術語不能誤傷日常說法；真正的對岸說法仍要轉。"""
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {
+        "快打开门": "快打開門", "只要能打倒对象就行": "只要能打倒對象就行", "谢谢大家的支持": "謝謝大家的支持",
+        "汤溢出来了": "湯溢出來了", "是循环系统呢": "是循環系統呢", "娱乐项目越来越多": "娛樂項目越來越多",
+        "我不会放你通过这里": "我不會放你通過這裡", "就让我通过吧": "就讓我通過吧", "通过这个来检测": "透過這個來檢測",
+        "居酒屋的菜单上有": "居酒屋的菜單上有", "从开始菜单里选": "從開始選單裡選", "主菜单键": "主選單鍵",
+        "被登录为世界文化遗产": "被登錄為世界文化遺產", "登录不了": "登入不了",
+        "用鼠标看屏幕上的视频": "用滑鼠看螢幕上的影片", "下载软件的信息": "下載軟體的資訊",
+    }.items():
+        assert postprocess(src, "s2twp", {}) == want
+
+
+def test_tw_fix_common_words_e175():
+    """12-22 E175：人工字幕慣用的說法（英文、日文、常常、平常、糟了、哇）。"""
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {
+        "英语没问题": "英文沒問題", "英语系的人": "英語系的人", "日语好难": "日文好難",
+        "我平时经常这样": "我平常常這樣", "经常性的活动": "經常性的活動",
+        "糟糕！糟糕了！": "糟了！糟了！", "真糟糕啊": "真糟糕啊", "呜哇，好厉害": "哇，好厲害",
+    }.items():
+        assert postprocess(src, "s2twp", {}) == want
+
+
+def test_tw_fix_one_to_many_chars_e176():
+    """12-22 E176：一簡對多繁轉錯的字；正確的用法不能被改到。"""
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    for src, want in {
+        "好懷唸啊": "好懷念啊", "自制的奶油醬汁": "自製的奶油醬汁", "強棒面的麵條": "強棒麵的麵條", "谷內屋制面廠": "谷內屋製麵廠",
+        "都是你乾的": "都是你幹的", "你乾脆拿著": "你乾脆拿著", "幹得好乾得好": "幹得好幹得好", "沒采取措施": "沒採取措施",
+        "福岡的細面": "福岡的細麵", "詳細面談": "詳細面談", "吃軟面": "吃軟麵", "醬汁里加了醋": "醬汁裡加了醋",
+        "我來喂她吧": "我來餵她吧", "喂，她在": "喂，她在", "千鈞一髮": "千鈞一髮", "沒有自制力": "沒有自制力",
+        "畫畫水平": "畫畫水準", "地面水平線": "地面水平線", "興高采烈": "興高采烈",
+    }.items():
+        assert fix_tw_terms(src) == want, src
+
+
+def test_worker_repeated_shout_not_failed():
+    """12-22 E178：連喊同一句時，前文已有一樣的譯文，不帶前文重翻的結果不能再被當成抄前文。"""
+    from live_translator.translate.worker import TranslationWorker
+
+    class Tr(FakeTranslator):
+        glossary: dict = {}
+
+        def translate(self, text, context=(), src_lang="ja"):
+            return "森林之家！森林之家！森林之家！"
+
+    w = TranslationWorker(Tr(""), lambda e: None, 4)
+    ctx = [("森の家!", "森林之家！"), ("森の家!森の家!", "森林之家！森林之家！")]
+    out, ok = w._repair("森の家!森の家!森の家!", "森林之家！森林之家！森林之家！", ctx, "ja")
+    assert ok and out == "森林之家！森林之家！森林之家！"
+
+
+def test_zh_half_width_punct_e179():
+    """12-22 E179：中文後面的半形問號、驚嘆號換成全形；英文、數字後面不動。"""
+    from live_translator.translate.fillers import strip_zh_fillers
+
+    for src, want in {
+        "那下一首歌是?": "那下一首歌是？", "碰5公司!": "碰5公司！", "哎呀?咦?": "哎呀？咦？", "Rock Star!": "Rock Star!",
+        "怎麼辦啊！？？哎呀": "怎麼辦啊！？哎呀", "真的嗎？！": "真的嗎？！", "真的假的！？": "真的假的！？",
+    }.items():
+        assert strip_zh_fillers(src) == want, src
+
+
+def test_glossary_repo_not_report():
+    """12-22 E177：「レポ」是 repo；「レポート」（報告）、「レポラボ」（聽錯的 ねぽらぼ）不套用。"""
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"レポ": "repo"}
+    assert relevant_glossary(g, ["レポとかね。"]) == g
+    assert relevant_glossary(g, ["レポート提出した"]) == {} and relevant_glossary(g, ["レポラボだ!"]) == {}
+    assert relevant_glossary({"コロネ": "沁音"}, ["コロネスキーの皆さん"]) == {}
+
+
+def test_chrf_ocr_fixed_typos():
+    """12-22 E180：中文字幕 OCR 的固定錯字，評分前還原；正常的字不動。"""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    from eval_translation import norm
+
+    for bad, good in {"好属害": "好厲害", "因寫是第次": "因為是第一次", "會會不樣": "會不會不一樣", "怎辦": "怎麼辦",
+                      "什麼磨意思": "什麼意思", "波雨卡": "波爾卡"}.items():
+        assert norm(bad) == norm(good)
+    assert norm("這想法不錯") == "這想法不錯" and norm("怎麼辦") == "怎麼辦"
+
+
+def test_drop_extra_question_e182():
+    """原文只有「!」、譯文卻寫「！？」時改成「！」；真的在問的不動。"""
+    from live_translator.translate.fillers import live_wording
+
+    assert live_wording("おもろすぎる!", "太有趣了吧！？") == "太有趣了吧！"
+    assert live_wording("私の!全ての原点が!", "我的！？一切的原點！？") == "我的！一切的原點！"
+    assert live_wording("何それ!やばい!", "那是什麼！？太扯了！？") == "那是什麼！？太扯了！"
+    assert live_wording("マジで!?", "真的！？") == "真的！？"          # 原文有問號
+    assert live_wording("それだろ!", "就是那個，對吧！？") == "就是那個，對吧！？"
+    assert live_wording("", "太有趣了吧！？") == "太有趣了吧！？"      # 不知道原文就不動
+
+
+def test_sakura_7b_glossary_rescue_e183():
+    """7B 沒照詞彙表翻時，把詞換成中文再翻一次；沒有變好就留原來的。"""
+    from live_translator.translate.sakura import SakuraTranslator
+
+    def make(replies):
+        t = SakuraTranslator({"model": "x", "opencc": "s2twp"}, {"ホロドリ": "Holodori"})
+        asked = []
+
+        def chat(_system, prompt):
+            asked.append(prompt)
+            return replies[len(asked) - 1]
+        t.chat = chat
+        return t, asked
+
+    t, asked = make(["玩过霍罗多利的人都会知道", "玩过holodori的人都会知道"])
+    assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過Holodori的人都會知道"
+    assert len(asked) == 2 and "Holodoriやった人" in asked[1]
+    t, asked = make(["玩过霍罗多利的人都会知道", "玩过那个的人都会知道"])
+    assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過霍羅多利的人都會知道"
+    t, asked = make(["玩过Holodori的人都会知道"])
+    assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過Holodori的人都會知道" and len(asked) == 1
+
+
+def test_zh_punct_cleanup_e185():
+    from live_translator.translate.fillers import strip_zh_fillers
+
+    assert strip_zh_fillers("傳來了「我進去了，」的聲音") == "傳來了「我進去了」的聲音"
+    assert strip_zh_fillers("看到小不點的話確實會……。") == "看到小不點的話確實會……"
+    assert strip_zh_fillers("那場ＬＩＶＥ　太棒了") == "那場LIVE 太棒了"
+
+
+def test_missed_terms_skip_inner_words_e183():
+    """「キロメートル」裡的「メートル」不算漏譯；「マイクロメートル」不是公尺；貓叫聲不是安雅。"""
+    from live_translator.translate.base import relevant_glossary
+    from live_translator.translate.sakura import SakuraTranslator
+
+    g = {"メートル": "公尺", "キロメートル": "公里", "アニャ": "安雅", "ねねち": "音音", "ねね": "音音"}
+    t = SakuraTranslator({"model": "x", "opencc": "s2twp"}, g)
+    assert t._missed_terms("3キロメートル走った", "跑了3公里") == {}
+    assert t._missed_terms("3メートル走った", "跑了3米") == {"メートル": "公尺"}
+    assert t._missed_terms("ねねちに50点", "我得到了50分") == {"ねねち": "音音"}
+    assert "メートル" not in relevant_glossary(g, ["数十マイクロメートル"])
+    assert "アニャ" not in relevant_glossary(g, ["ニャアニャア"]) and "アニャ" in relevant_glossary(g, ["じゃあ、アニャ!"])
+
+
+def test_tw_units_and_ref_fix_e188_e189():
+    import sys
+    from pathlib import Path
+
+    from live_translator.translate.base import relevant_glossary
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("深度1500米，直徑33釐米") == "深度1500公尺，直徑33公分"
+    assert fix_tw_terms("跑了3千米，吃了2米飯，幾十微米") == "跑了3公里，吃了2米飯，幾十微米"
+    assert "リリカ" not in relevant_glossary({"リリカ": "莉莉華"}, ["リリカルなのは"])
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    from eval_translation import fix_ref
+
+    assert fix_ref("儒烏風亭螺鈿的電腦很卡", "newtalent") == "我的電腦很卡"
+    assert fix_ref("儒烏風亭螺鈿的電腦很卡", "zh") == "儒烏風亭螺鈿的電腦很卡"      # 別組是真的在講她
+
+
+def test_tw_game_names_e194():
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("怪物獵人和街頭霸王，還有生化危機") == "魔物獵人和快打旋風，還有惡靈古堡"
+    assert fix_tw_terms("便利店買薯片，攀巖，手冢治虫") == "便利商店買洋芋片，攀岩，手塚治虫"
+    assert fix_tw_terms("便利商店") == "便利商店"
+
+
+def test_quality_hangul_e195():
+    from live_translator.translate.quality import problems
+
+    assert problems("特戰英豪有「디테이크」這種詞", "ヴァロラントでディテイクとか") == ["hangul"]
+    assert problems("他說「안녕」", "안녕って言った") == []
+
+
+def test_li_after_more_words():
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert fix_tw_terms("嘴巴里好清爽，團體頻道里，沙拉里也有") == "嘴巴裡好清爽，團體頻道裡，沙拉裡也有"
+    assert fix_tw_terms("拿坡里義大利麵") == "拿坡里義大利麵"
+
+
+def test_sofia_alias_and_ref_glyphs_e192_e193():
+    import sys
+    from pathlib import Path
+
+    from live_translator.asr.title_names import load_members
+
+    zh = {k: v["zh"] for k, v in load_members("data/auto_glossary.yaml").items()}
+    assert all(zh[m]["ソフィア"] == "索比亞" for m in ("宙科そぴあ", "鈴鳴つづり", "熱千めら", "百灯キョーコ"))
+    assert "ソフィア" not in zh["獅白ぼたん"]
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tuning"))
+    from eval_translation import norm
+
+    assert norm("这里的拉面因爲那家伙好懷念") == norm("這裡的拉麵因為那傢伙好懷念")
+
+
+def test_terms_only_when_e190():
+    from live_translator.translate.base import relevant_glossary
+    from live_translator.translate.fillers import live_wording
+
+    g = {"ヤゴ": "YAGOO", "ポン": "PON", "ロケ": "外景"}
+    def used(s):
+        return sorted(relevant_glossary(g, [s]))
+    assert used("おいヤゴ見てるか!") == ["ヤゴ"] and used("ヤゴー、ロケでもいいよ") == ["ヤゴ", "ロケ"]
+    assert used("まだポンじゃない") == ["ポン"]
+    assert used("ポンした方がいいの?ポンコツ、ピンポン、ロケット、ロケラン") == []
+    assert live_wording("カメラを設置した", "設定了攝影機") == "設置了攝影機"
+    assert live_wording("設定を変えた", "改了設定") == "改了設定"
+
+
+def test_wrong_numbers():
+    """數字譯錯才抓；折扣、24 小時制、國字、概數都算對（E198）。"""
+    from live_translator.translate.quality import wrong_numbers as w
+
+    for src, tgt in (("40%オフ。", "打8折。"), ("4.0止まりです。", "是5.0。"), ("洋菓子の9文字!", "西式點心這四個字！"),
+                     ("ガチ2いらない", "不需要5啊")):
+        assert w(tgt, src), (src, tgt)
+    for src, tgt in (("40%オフ。", "打六折。"), ("3割引", "打七折"), ("21時スタート", "晚上9點開始"), ("0時には就寝", "晚上十二點就寢"),
+                     ("2、3人倒れてた", "兩三個人倒了"), ("1万2000円", "一萬兩千日圓"), ("2万5000", "2.5萬"), ("30分", "半小時"),
+                     ("50-50", "五五開"), ("2人以外", "除了她們倆"), ("1500円", "一千五百日圓"), ("20周年", "二十週年"), ("GTA6", "俠盜獵車手")):
+        assert not w(tgt, src), (src, tgt)
+
+
+def test_worker_fixes_wrong_number():
+    """數字譯錯時不帶前文重翻；重翻還是錯就留原本的（E198）。"""
+    from live_translator.events import SubtitleEvent
+    from live_translator.translate.worker import TranslationWorker
+
+    class Fake:
+        glossary: dict = {}
+
+        def __init__(self, second):
+            self.second, self.calls = second, 0
+
+        def translate(self, text, context=(), lang="ja"):
+            self.calls += 1
+            return "打8折。" if self.calls == 1 else self.second
+
+    for second, want in (("打六折喔。", "打六折喔。"), ("打9折。", "打8折。")):
+        w = TranslationWorker(Fake(second), lambda e: None)
+        assert w._translate([SubtitleEvent(1, "final", "40%オフ。", "", 0, 1, "ja")])[0].target == want
+
+
+def test_e197_e199_wording():
+    from live_translator.translate.base import glossary_for
+    from live_translator.translate.fillers import live_wording, strip_zh_fillers
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    assert strip_zh_fillers("哎呀，這還真是難") == "這還真是難"
+    assert strip_zh_fillers("哎呀！") == "哎呀！"
+    assert strip_zh_fillers("沒錯沒錯，就是那樣") == "對對，就是那樣"
+    assert live_wording("赤羽さんと話した", "跟赤羽同學聊過") == "跟赤羽桑聊過"
+    assert live_wording("りんくん分かる?", "凜同學知道嗎？") == "凜君知道嗎？"
+    assert live_wording("同級生の谷さん", "谷同學") == "谷同學"
+    assert fix_tw_terms("數碼暴龍里的井蓋") == "數碼寶貝裡的人孔蓋"
+    g = {"ブリーチ": "死神BLEACH", "リーチ": "立直", "メイプル": "楓之谷", "ウルト": "大招"}
+    assert set(glossary_for(g, "ブリーチ3番隊の隊長")) >= {"ブリーチ"} and "リーチ" not in glossary_for(g, "ブリーチ3番隊の隊長")
+    assert "ブリーチ" not in glossary_for(g, "髪をブリーチした")
+    assert "リーチ" in glossary_for(g, "リーチ!") and "リーチ" not in glossary_for(g, "武器のリーチが長い")
+    assert "ウルト" not in glossary_for(g, "ウルトラマン") and "メイプル" not in glossary_for(g, "メイプルシロップ")
+
+
+def test_sakura_overlong_retries_without_context():
+    """7B 把前一句接在譯文後面時，不帶前文重翻（E201）；抄到前句但長度正常的不動。"""
+    from live_translator.translate.sakura import SakuraTranslator
+
+    tr = SakuraTranslator({"model": "x"}, {})
+    calls = []
+
+    def fake(text, context):
+        calls.append(bool(context))
+        return "因為會發生啊，就只能想辦法擊潰了，之類的，或多或少" if context else "因為會發生啊"
+
+    tr._translate_once = fake
+    assert tr.translate("発生しちゃうから、", [("前", "就只能想辦法擊潰了，之類的，或多或少")]) == "因為會發生啊"
+    assert calls == [True, False]
+    calls.clear()
+    tr.translate("もしかしたら発生しちゃうかもしれないから、それは仕方ないよね", [("前", "後")])
+    assert calls == [True]
+
+
+def test_peko_tail():
+    """佩克拉的語尾「ぺこ」不當成人名：送翻前拿掉，譯文句尾補「佩可」（E203）。"""
+    from live_translator.translate.fillers import add_tail, strip_ja_fillers
+
+    for a, b in [("あきらめるのはまだ早いぺこ", "あきらめるのはまだ早い"),
+                 ("諦めるのはまだ早いぺこ!ぺこらと走るぞ!", "諦めるのはまだ早い!ぺこらと走るぞ!"),
+                 ("あと一歩及ばないぺこだけどな", "あと一歩及ばないけどな"),
+                 ("これは審議ではないぺこですか?", "これは審議ではないですか?")]:
+        assert strip_ja_fillers(a) == b
+    for s in ("ぺこらだよ", "ぺこーらの走り", "ぺこちゃん", "はらぺこだよ", "お腹ペコペコ!", "ぺこあらぺこ!", "ぺこ", "ぺこりとお辞儀"):
+        assert strip_ja_fillers(s) == s and add_tail(s, "你好！") == "你好！"
+    assert add_tail("まだ早いぺこ!走るぞ!", "還太早了！要跑囉！") == "還太早了佩可！要跑囉！"
+    assert add_tail("まだ早いぺこ", "現在放棄還太早了") == "現在放棄還太早了佩可"
+    assert add_tail("走るぞ!", "要跑囉！") == "要跑囉！"
+    # 在句子中間（「〜ぺこだけどな」「〜ぺこって書いてある」）只拿掉、不補
+    assert add_tail("及ばないぺこだけどなーはっはっは", "還差一步呢，哈哈哈") == "還差一步呢，哈哈哈"
+    assert add_tail("いい調子ぺこって書いてある。", "上面寫著「狀況良好」。") == "上面寫著「狀況良好」。"
+
+
+def test_e204_e205_terms_context():
+    """E204、E205：會和一般詞重疊的詞只在對的前後文套用。"""
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"コンボ": "combo", "コボ": "kobo", "白神": "白上", "ロゴ": "logo"}
+    for s, k in [("114コンボでした", "コンボ"), ("コボちゃんが貼って", "コボ"), ("白神さんの同期", "白神"), ("このロゴかっこいい", "ロゴ")]:
+        assert k in relevant_glossary(g, [s])
+    for s in ("ボコボコにされた", "開けコンボタン", "コンボイ司令官", "白神山地", "ロゴスの話"):
+        assert not relevant_glossary(g, [s])
+
+
+def test_e206_titles_context():
+    """E206：作品名和一般詞同字時，看前後文才套用台灣譯名。"""
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"ワンピース": "航海王", "ナルト": "火影忍者", "バイオ": "惡靈古堡", "エヴァ": "福音戰士", "スプラ": "斯普拉遁", "マリカ": "瑪利歐賽車"}
+    for s, k in [("ワンピースのアニメ見た", "ワンピース"), ("ナルト好きなんだよね", "ナルト"), ("バイオ4やってた", "バイオ"),
+                 ("エヴァ見た?", "エヴァ"), ("スプラやろう", "スプラ"), ("マリカの配信", "マリカ")]:
+        assert k in relevant_glossary(g, [s])
+    for s in ("白いワンピース着てる", "ラーメンのナルト", "ナルトたい焼き", "バイオマス", "バイオニア", "エヴァラボ", "フォーエヴァー", "スプラッシュ", "マリカちゃん"):
+        assert not relevant_glossary(g, [s])
+
+
+def test_e206_e207_postprocess():
+    from live_translator.translate.postprocess import postprocess
+
+    for a, b in [("只狼", "隻狼"), ("赛马娘", "賽馬娘"), ("咒术回战", "咒術迴戰"), ("世界计划", "世界計畫"), ("口袋妖怪", "寶可夢"),
+                 ("土豆", "馬鈴薯"), ("卷心菜", "高麗菜"), ("圆珠笔", "原子筆"), ("烧麦", "燒賣")]:
+        assert postprocess(a, "s2twp", {}) == b
+
+
+def test_e207_daily_terms_context():
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"セブン": "7-11", "レバー": "肝", "いくら": "鮭魚卵", "イクラ": "鮭魚卵", "もんじゃ": "文字燒", "ユニバ": "環球影城", "パフェ": "聖代"}
+    for s, k in [("セブンに行って", "セブン"), ("レバー食べた", "レバー"), ("いくら丼", "いくら"), ("イクラ好き", "イクラ"),
+                 ("もんじゃ焼き", "もんじゃ"), ("ユニバ行きたい", "ユニバ"), ("パフェ食べたい", "パフェ")]:
+        assert k in relevant_glossary(g, [s])
+    for s in ("ラッキーセブン", "レバーを引いて", "いくらですか", "いくら食べても", "マイクラ", "そんなもんじゃない", "ユニバース", "パフェクト"):
+        assert not relevant_glossary(g, [s])
+
+
+def test_e208_member_names_context():
+    """E208：和一般詞重疊的成員名字，像人名時才套用。"""
+    from live_translator.translate.base import relevant_glossary
+
+    g = {k: "x" for k in ("フレア", "フワモコ", "オリー", "カエラ", "こぼちゃん", "すいちゃん", "かなたん", "ちょこ先", "おまるん")}
+    for s, k in [("フレアと遊んだ", "フレア"), ("フワモコちゃん", "フワモコ"), ("オリー先輩", "オリー"), ("カエラさん", "カエラ"),
+                 ("こぼちゃんが", "こぼちゃん"), ("すいちゃんは今日も", "すいちゃん"), ("かなたんと", "かなたん"), ("ちょこ先と", "ちょこ先"), ("おまるんが", "おまるん")]:
+        assert k in relevant_glossary(g, [s])
+    for s in ("フレアスカート", "太陽フレア", "フワモコな生地", "オリーブ", "木村カエラ", "でこぼちゃん", "どこかなたんだ"):
+        assert not relevant_glossary(g, [s]), s
+
+
+def test_e209_game_terms_context():
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"天井": "保底", "ラグ": "延遲", "キャリー": "carry", "エイム": "瞄準"}
+    for s, k in [("天井まで回した", "天井"), ("ラグがひどい", "ラグ"), ("キャリーしてくれて", "キャリー"), ("エイム悪い", "エイム")]:
+        assert k in relevant_glossary(g, [s])
+    for s in ("天井が高い部屋", "ラグビー見た", "フラグ立った", "キャリーケース", "クレイム"):
+        assert not relevant_glossary(g, [s]), s
+
+
+def test_e210_cut_tail_and_romaji():
+    from live_translator.translate.fillers import strip_ja_fillers
+    from live_translator.translate.quality import problems
+
+    assert strip_ja_fillers("ますー。Amazon等でね、買えます") == "Amazon等でね、買えます"
+    assert strip_ja_fillers("です。大好きなね") == "大好きなね"
+    for s in ("ですから、行きます。", "ますます頑張る。はい", "ですよね。そう", "ますー。"):
+        assert strip_ja_fillers(s) == s
+    # 原文別處有英文，也要查出殘留拼音；原文本來就有的字、詞彙表指定的字不算
+    assert "romaji" in problems("masu，可以在Amazon買到", "ますー、Amazonで買えます")
+    assert "romaji" not in problems("今天玩demo", "今日はdemoやる")
+    assert "romaji" not in problems("做repo也不錯", "レポもいいね", allowed=["repo"])
+
+
+def test_e210_small_model_keeps_name():
+    from live_translator.translate.sakura import SakuraSmallTranslator
+
+    tr = SakuraSmallTranslator.__new__(SakuraSmallTranslator)
+    tr.glossary = {"ウタノ": "ウタノ"}
+    calls = []
+
+    def once(text, context):
+        calls.append(len(context))
+        if context or "さん" not in text:
+            return "她是第一次見面嘛，也是台灣人"
+        return "ウタノ小姐也是第一次見面嘛"
+
+    tr._once = once
+    assert tr.translate("初めて会うわけじゃん、ウタノも", [("前", "前面")]) == "ウタノ也是第一次見面嘛"
+    assert calls == [1, 0, 0]
+
+
+def test_translate_terms_do_not_touch_hotwords():
+    """只給翻譯用的詞不能和詞彙表的詞重複：重複時會從聽寫提示詞拿掉，悄悄改變聽寫結果（12-23 的 メン限，E211）。"""
+    import yaml
+
+    from live_translator.config import ROOT, glossary_hotwords, load_glossary
+
+    auto = ROOT / "data" / "auto_glossary.yaml"
+    only = yaml.safe_load(auto.read_text(encoding="utf-8"))["translate_terms"]
+    base = yaml.safe_load((ROOT / "glossary.example.yaml").read_text(encoding="utf-8"))["terms"]
+    hot = glossary_hotwords({}, load_glossary(ROOT / "glossary.example.yaml", auto), auto)
+    lost = [k for k in base if k in only and k not in hot and any(ord(c) > 0x3000 for c in k)]
+    assert not lost, lost
+
+
+def test_e212_vtuber_terms_context():
+    from live_translator.translate.base import relevant_glossary
+
+    g = {"ゲーマーズ": "GAMERS", "中の人": "中之人", "コール": "應援", "歌ってみた": "翻唱", "セトリ": "歌單"}
+    for s, k in [("ホロライブゲーマーズの猫又おかゆ", "ゲーマーズ"), ("中の人の話", "中の人"), ("コールの練習しよう", "コール"),
+                 ("歌ってみた出しました", "歌ってみた"), ("セトリどうしよう", "セトリ")]:
+        assert k in relevant_glossary(g, [s]), s
+    for s in ("ゲーマーズの皆さん", "世の中の人", "家の中の人", "イコールして", "アルコールの話", "コールセンター", "一回歌ってみたけど難しい"):
+        assert not relevant_glossary(g, [s]), s
+
+
+def test_e214_terms():
+    from live_translator.translate.base import relevant_glossary
+    from live_translator.translate.postprocess import postprocess
+
+    g = {"ワンちゃん": "機會"}
+    assert relevant_glossary(g, ["ワンちゃんあるか?"]) and relevant_glossary(g, ["ワンちゃん勝てる"])
+    assert not relevant_glossary(g, ["ワンちゃん可愛い"]) and not relevant_glossary(g, ["ワンちゃんがいる"])
+    for a, b in [("踩刹车", "踩煞車"), ("第一次联动", "第一次連動"), ("看烟花", "看煙火"), ("手柄手教你", "手把手教你"),
+                 ("积攒点数", "累積點數"), ("水平线", "水平線")]:
+        assert postprocess(a, "s2twp", {}) == b
+
+
+def test_e215_songs_places():
+    from live_translator.translate.base import glossary_for
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    g = {k: "x" for k in ("ロキ", "シャルル", "サザン", "ラッド", "すすきの")}
+    for s in ("次はロキ歌おうかな。", "シャルルっていい曲だよね。", "昨日サザンのライブ行ってきた。", "昨日すすきのに行ってきた。"):
+        assert len(glossary_for(g, s)) == 1, s
+    for s in ("ロキが攻撃してきた。", "ブロッキング", "シャルル王の時代", "すすきの穂がきれい"):
+        assert not glossary_for(g, s), s
+    assert fix_tw_terms("在夜晚賓士的歌") == "在夜晚奔馳的歌"
+    assert fix_tw_terms("他開賓士來") == "他開賓士來"
+
+
+def test_e216_names_level():
+    from live_translator.translate.base import glossary_for
+    from live_translator.translate.postprocess import postprocess
+
+    g = {"千葉": "千速", "ポラボ": "nePoLABO"}
+    assert "千葉" in glossary_for(g, "じゃあ、千葉と私からいこう!")
+    assert "千葉" not in glossary_for(g, "千葉県に住んでる")
+    assert "ポラボ" not in glossary_for(g, "ネポラボ揃ったね")
+    for s, want in (("想法水平好厲害。", "想法水準好厲害。"), ("普通水平對吧", "普通水準對吧"),
+                    ("海面水平線", "海面水平線"), ("保持水平", "保持水平"), ("水平的方向", "水平的方向")):
+        assert postprocess(s, None, {}) == want, s
+
+
+def test_e217_brands_whole_word():
+    from live_translator.translate.base import glossary_for
+
+    g = {k: "x" for k in ("ドンキ", "ジャイアン", "ニトリ", "レゴ", "ガチャガチャ")}
+    for s in ("ドンキで買った", "ジャイアンみたい", "ニトリ行ってきた", "レゴ作る", "ガチャガチャ回した"):
+        assert len(glossary_for(g, s)) == 1, s
+    for s in ("ドンキーコング", "ジャイアントパンダ", "ニトリル手袋", "アレゴリー", "ガチャガチャうるさい"):
+        assert not glossary_for(g, s), s
+
+
+def test_e218_abbr():
+    from live_translator.translate.base import glossary_for
+    from live_translator.translate.postprocess import fix_tw_terms
+
+    g = {"インフル": "流感", "オールした": "通宵沒睡"}
+    assert "インフル" in glossary_for(g, "インフルかかった")
+    assert not glossary_for(g, "インフルエンサーになりたい。コントロールした。")
+    assert fix_tw_terms("我貼了創可貼，買了煤氣灶。") == "我貼了OK繃，買了瓦斯爐。"
+
+
+def test_e220_ingame_and_e221_sousou():
+    from live_translator.translate.base import glossary_for
+    from live_translator.translate.fillers import live_wording
+
+    g = {k: "x" for k in ("ネザー", "ウパー", "色違い")}
+    assert len(glossary_for(g, "ネザー行こう")) == 1
+    assert len(glossary_for(g, "ポケモンの色違い出た")) == 1
+    assert not glossary_for(g, "ネザーランドドワーフのウサギ、服の色違い買った")
+    assert live_wording("そうそうそう。それで", "對了對了。然後") == "對對。然後"
+    assert live_wording("あ、そういえば", "對了對了，") == "對了對了，"
+
+
+def test_e222_characters():
+    from live_translator.translate.base import glossary_for
+
+    g = {"ゾロ": "索隆", "サンジ": "香吉士"}
+    assert len(glossary_for(g, "ゾロとサンジ")) == 2
+    assert not glossary_for(g, "ゾロ目出た！サンジュウ")
+
+
+def test_e222_glossary_words_survive_opencc():
+    from live_translator.translate.postprocess import postprocess
+
+    g = {"リヴァイ": "里維", "デンジ": "淀治"}
+    assert postprocess("里维说淀治来了", "s2twp", g) == "里維說淀治來了"
+    assert postprocess("家里", "s2twp", g) == "家裡"
+
+
+def test_e224_fps_terms():
+    from live_translator.translate.base import glossary_for
+
+    g = {k: "x" for k in ("グレ", "スモーク", "スナ", "野良", "安置", "チーター", "芋って")}
+    for t in ("グレ投げまくって", "グレで困らせよ。", "スモーク焚いて", "スナに抜かれた", "野良の人強い", "安置どこ?", "チーターいるんだけど", "芋ってるやつ"):
+        assert len(glossary_for(g, t)) == 1, t
+    for t in ("あの子グレてた", "グレーゾーン", "スモークサーモン", "スナック食べる", "野良猫いた", "遺体安置所", "長芋って言う", "芋っておいしい", "動物園にチーターいるんだって", "リスナーさん"):
+        assert not glossary_for(g, t), t

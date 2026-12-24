@@ -119,6 +119,7 @@ py -3.12 -m venv .venv
 - 每場聽譯的聲音存在 `logs/live-*.pcm`（和字幕紀錄同名），可以直接當上面工具的音檔
 - 比較辨識模型：`.\.venv\Scripts\python.exe scripts\compare_asr.py 音檔 --start 0 --end 90`，結果在 `docs/asr-compare.md`
 - `translate.models`：依語言指定模型，預設日文是 `auto`（顯示記憶體 8GB 以下用 Sakura-1.5B，其他用 Sakura-7B，見 `translate.ja_auto`）、英文用 `translate.model`（Hy-MT2-1.8B）
+- `translate.title_names`：分頁標題提到 hololive 成員時，把她容易和一般詞搞混的暱稱（例：ねね→音音）加進翻譯詞彙表，換標題就換掉；預設開
 - `asr.incomplete_hold_ms`：句子像沒講完（〜て、〜けど、and…）時多等多久再切句，預設 1000
 - 比較翻譯模型：`.\.venv\Scripts\python.exe scripts\compare_models.py logs\live-xxx.srt`，結果在 `docs/translation-compare.md`
 - `translate.provider: openai` + `base_url` + `api_key_env`：改用 OpenRouter 等雲端 API

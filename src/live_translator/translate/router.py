@@ -75,6 +75,12 @@ class RoutingTranslator(Translator):
         for t in [self.default, *self.by_lang.values()]:
             t.set_topic(title)
 
+    def set_title_names(self, title: str) -> None:
+        """裡面真正翻譯的模型也要換詞彙表，只換外殼的不會生效（E149 評測曾因此白跑）。"""
+        super().set_title_names(title)
+        for t in self._all():
+            t.set_title_names(title)
+
     def pick(self, lang: str, text: str = "") -> Translator:
         if text and has_english_phrase(text):
             return self.default

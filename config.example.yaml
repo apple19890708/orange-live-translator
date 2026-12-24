@@ -41,7 +41,7 @@ asr:
   min_speech_ms: 300           # 太短的聲音忽略
   loud_rms: 0.05               # 大聲說話時不算停頓（激動喊叫時 VAD 常判斷錯，I16）：音量門檻；0 = 關閉。連續偵測下漏聽＋聽錯 對照組 8.6%→7.2%（E72，11-26 使用者決定採用）
   loud_min_prob: 0.05          # 配合 loud_rms：VAD 機率至少要這麼多（純音樂通常接近 0）
-  rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（量測中，E134）
+  rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（E134：中文OCR組翻譯 −0.3，12-15 使用者決定維持關閉）
   rescue_rms: 0.05             # 配合 rescue_s：多大聲才算（和 loud_rms 同單位）
   retry_sparse: false          # 定稿太稀疏（前文提示讓 Whisper 跳過句子開頭，I16）就不給前文重聽
   sparse_min_s: 5.0            # retry_sparse：句子至少幾秒才檢查
@@ -72,6 +72,7 @@ translate:
   partial_min_chars: 8          # 暫定譯文：比上次翻的多出幾個字才再翻一次
   partial_model: ""             # 暫定譯文另用的模型（例：hf.co/tencent/Hy-MT2-1.8B-GGUF:Q8_0，較快）；空白＝和定稿同一個（E109 量測中）
   title_context: true          # 把聽譯分頁的標題（直播標題）當翻譯背景給 Sakura（只放前文區，不給辨識）；chrF 對照組 39.05→39.8、中文 OCR 組 29.0→29.7、調校組持平（E95）
+  title_names: true            # 分頁標題提到 hololive 成員時，把她容易和一般詞搞混的暱稱（ねね→音音）加進翻譯詞彙表；換標題就換掉（成員表的 zh，E149）
   hymt_ja_guard: true          # Hy-MT2 翻日文時，譯文把前面幾句也翻進來（比原文長太多、或抄了前文譯文）就不帶前文重翻一次（E138）
   # 日文交給 Hy-MT2 時（8GB 顯示卡、models.ja 設成 Hy-MT2）才有作用的實驗選項，預設都關閉（E136：都沒有穩定變好）：
   # hymt_ja_title: false         # 直播標題當背景（調校組 −1.0）
