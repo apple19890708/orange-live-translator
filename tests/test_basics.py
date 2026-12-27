@@ -1342,7 +1342,7 @@ def test_video_subs_stop_when_switched(monkeypatch):
 
     calls = []
 
-    def fake_translate_video(vid, translator, model_name, on_progress=None, use_cache=True, position=None):
+    def fake_translate_video(vid, translator, model_name, on_progress=None, use_cache=True, position=None, check=None):
         calls.append(vid)
         for i in range(1, 101):
             if vid == "AAAAAAAAAAA" and i == 3:
@@ -2531,7 +2531,7 @@ def test_video_subs_idle_notice(monkeypatch):
     import live_translator.subtitles.youtube as yt
     from live_translator.server.ws import WSServer
 
-    def fake(vid, translator, model_name, on_progress=None, use_cache=True, position=None):
+    def fake(vid, translator, model_name, on_progress=None, use_cache=True, position=None, check=None):
         if vid == "NNNNNNNNNNN":
             raise yt.NoSubtitles(vid)
         on_progress(1, 2, [])
@@ -3594,8 +3594,9 @@ def test_sakura_7b_glossary_rescue_e183():
     t, asked = make(["玩过霍罗多利的人都会知道", "玩过holodori的人都会知道"])
     assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過Holodori的人都會知道"
     assert len(asked) == 2 and "Holodoriやった人" in asked[1]
-    t, asked = make(["玩过霍罗多利的人都会知道", "玩过那个的人都会知道"])
-    assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過霍羅多利的人都會知道"
+    # 第三次是羅馬字佔位（E230）；佔位也沒出現就保留第一次的譯文
+    t, asked = make(["玩过霍罗多利的人都会知道", "玩过那个的人都会知道", "玩过这个的人都会知道"])
+    assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過霍羅多利的人都會知道" and len(asked) == 3
     t, asked = make(["玩过Holodori的人都会知道"])
     assert t.translate("ホロドリやった人全員にバレるじゃん") == "玩過Holodori的人都會知道" and len(asked) == 1
 
@@ -3995,3 +3996,382 @@ def test_e224_fps_terms():
         assert len(glossary_for(g, t)) == 1, t
     for t in ("あの子グレてた", "グレーゾーン", "スモークサーモン", "スナック食べる", "野良猫いた", "遺体安置所", "長芋って言う", "芋っておいしい", "動物園にチーターいるんだって", "リスナーさん"):
         assert not glossary_for(g, t), t
+
+
+def test_capture_title_change():
+    """聽譯中換影片：新標題會送到 on_capture；只有通知數變了不算換影片（I38）。"""
+    import asyncio
+    import json
+
+    from live_translator.server.ws import WSServer
+
+    class FakeWS:
+        def __init__(self, msgs):
+            self.msgs = [json.dumps({"type": "capture", "version": "99.0", **m}) for m in msgs]
+
+        async def send(self, data):
+            pass
+
+        async def __aiter__(self):
+            for m in self.msgs:
+                yield m
+
+    got = []
+    srv = WSServer("127.0.0.1", 0, lambda: {}, on_capture=lambda on, title: got.append((on, title)))
+    asyncio.run(srv._handler(FakeWS([
+        {"on": True, "title": "雑談 - YouTube"}, {"on": True, "title": "(1) 雑談 - YouTube"},
+        {"on": True, "title": "(1) ケーキ - YouTube"}, {"on": False, "title": ""},
+        {"on": True, "title": "(2) ケーキ - YouTube"}])))
+    assert got == [(True, "雑談 - YouTube"), (True, "(1) ケーキ - YouTube"), (False, ""),
+                   (True, "(2) ケーキ - YouTube"), (False, "")]   # 最後一個是連線結束
+    assert not srv._capture_title
+
+
+def test_glossary_no_double_replace():
+    """譯文已經是「再販售」時，詞彙表 再販→再販售 不會再換一次（12-24 使用者標記的句子出現「再販售售」）。"""
+    from live_translator.translate.postprocess import apply_glossary
+
+    g = {"再販": "再販售", "ポルカ": "波爾卡"}
+    assert apply_glossary("對，是再販售。再販！", g) == "對，是再販售。再販售！"
+    assert apply_glossary("ポルカ和波爾卡", g) == "波爾卡和波爾卡"
+
+
+def test_hodori_hallucination():
+    """伴奏段落的固定幻聽要擋掉；一般句子提到 Instagram 不受影響（I37）。"""
+    from live_translator.asr.filters import is_hallucination
+
+    assert is_hallucination("Instagram & Twitter ホドリ")
+    assert is_hallucination("🐯 Sound Hodori 사운드 호돌이 サウンド ホドリ")
+    assert not is_hallucination("InstagramとTwitterもフォローしてね")
+    assert is_hallucination("※この動画は、私のチャンネルの字幕を使用しています。") and is_hallucination("Outro MusicOutro Music")
+    assert not is_hallucination("この動画の字幕、すごいね")
+
+
+def test_song_detector():
+    """唱歌＝標題像歌回＋聲音持續不斷；聊天（句間會安靜）和一般標題都不算（I37）。"""
+    import numpy as np
+
+    from live_translator.asr.song import SongDetector, is_song_title
+
+    assert is_song_title("【歌枠】クリスマス") and is_song_title("【KARAOKE/VTuber】") and is_song_title("Singing Stream")
+    assert not is_song_title("【雑談】のんびり") and not is_song_title("Using a new PC") and not is_song_title("")
+    loud, quiet = np.full(1600, 0.05, np.float32), np.full(1600, 0.001, np.float32)
+    d = SongDetector()
+    for i in range(300):   # 聊天：講 0.7 秒、停 0.3 秒
+        assert not d.feed(loud if i % 10 < 7 else quiet, 0.1)
+    got = [d.feed(loud if i % 20 else quiet, 0.1) for i in range(150)]   # 唱歌：幾乎不停
+    assert got[-1] and not got[10]
+    got = [d.feed(loud if i % 10 < 7 else quiet, 0.1) for i in range(150)]
+    assert not got[-1]
+
+
+def test_streaming_song_mode():
+    """歌曲模式：標題是歌回、伴奏持續，人聲偵測沒反應也要出歌詞；一直編同一個詞就改顯示「♪ 歌曲中」。
+    標題不是歌回時和以前一樣不出字幕（I37）。"""
+    import queue
+    import time
+
+    import numpy as np
+
+    from live_translator.asr.streamer import StreamingRecognizer
+    from live_translator.events import SONG_NOTE
+
+    class DeafVad:
+        threshold = 0.5
+
+        def feed(self, chunk):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    def run(title, texts):
+        class Eng:
+            current_lang = "ja"
+            n = 0
+
+            def detect(self, audio):
+                return "ja"
+
+            def transcribe(self, audio, final, prompt=None, lang=None):
+                self.n += final
+                return texts[self.n % len(texts)]
+
+        eng = Eng()
+        eng.title = title
+        q: "queue.Queue[np.ndarray]" = queue.Queue()
+        ev = []
+        r = StreamingRecognizer({"song_mode": "auto"}, q, ev.append, eng)
+        r.vad = DeafVad()
+        hum = np.random.default_rng(1).normal(0, 0.05, 1600).astype(np.float32)
+        for _ in range(500):
+            q.put(hum)
+        r.start()
+        t0 = time.time()
+        while time.time() - t0 < 10 and not q.empty():
+            time.sleep(0.05)
+        r.stop()
+        return ev
+
+    lyrics = ["君の胸の奥まで届くメロディ", "雪の無い道を歩くには", "落ち葉を蹴飛ばすなよ", "今にまた転ぶぞ"]
+    ev = run("【歌枠】クリスマス", lyrics)
+    assert [e for e in ev if e.state == "final"] and all(e.song for e in ev if e.state == "final")
+    assert not [e for e in run("【雑談】", lyrics) if e.state == "final"]
+    ev = run("【歌枠】クリスマス", ["早送り早送り早送り"])
+    assert not [e for e in ev if e.state == "final"]
+    assert [e.target for e in ev if e.state == "translated"][:1] == [SONG_NOTE]
+
+
+def test_worker_song_repeats_reuse_translation():
+    """同一首歌重複的歌詞沿用第一次的譯文；聊天的句子、換歌之後都重新翻。"""
+    from live_translator.events import SubtitleEvent
+    from live_translator.translate.worker import TranslationWorker
+
+    class Tr(FakeTranslator):
+        glossary: dict = {}
+        n = 0
+
+        def translate(self, text, context=(), src_lang="ja"):
+            Tr.n += 1
+            return f"第{'一二三四五六'[Tr.n - 1]}種翻法的歌詞"
+
+    w = TranslationWorker(Tr(""), lambda e: None, 4)
+    w.check_numbers = False
+
+    def go(i, text, t, song=True):
+        return w._translate([SubtitleEvent(i, "final", text, start=t, end=t + 5, lang="ja", song=song)])[0].target
+
+    a = go(1, "君の胸の奥まで届くようなメロディ", 100)
+    assert go(2, "つまらない建前や嫌なこと", 106) != a
+    assert go(3, "君の胸の奥まで届くようなメロディ。", 130) == a       # 副歌
+    assert go(4, "君の胸の奥まで届くようなメロディ", 136, song=False) != a
+    assert go(5, "君の胸の奥まで届くようなメロディ", 300) != a          # 隔很久：換歌了
+
+
+def test_sakura_placeholder_rescue():
+    """詞彙表的詞兩次都漏掉時，改用羅馬字佔位再翻；佔位沒原樣出現就保留原譯（E230）。"""
+    from live_translator.translate.sakura import SakuraTranslator
+
+    class Fake(SakuraTranslator):
+        def __init__(self, third):
+            super().__init__({"model": "sakura", "opencc": "s2twp"}, {"フランフラン": "Francfranc"})
+            self.third = third
+
+        def chat(self, system, user, options=None):
+            src = user.splitlines()[-1]
+            return self.third if "FURANFURAN" in src else "弗朗(N=18)兰(N=18)"
+
+    src = "さっきのフランフランに戻るんだけど"
+    assert Fake("回到刚才的Furanfuran吧").translate(src) == "回到剛才的Francfranc吧"
+    assert Fake("回到刚才的弗兰弗兰吧").translate(src) == "弗朗(N=18)蘭(N=18)"
+    # 較長片假名詞裡的一部分不換
+    assert "Francfranc" not in Fake("Furanfuran").translate("フランフランズに行く")
+
+
+def test_long_vowel_mark_in_chinese():
+    from live_translator.translate.postprocess import postprocess
+
+    assert postprocess("白ー", "s2twp", {}) == "白～"
+    assert postprocess("不ー是ー吧！", "s2twp", {}) == "不～是～吧！"
+    assert postprocess("キョーコ來了", "s2twp", {}) == "キョーコ來了"
+
+
+def test_fa_zhi_gan_conversion_e231():
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {
+        "一直发呆": "一直發呆", "一直发抖": "一直發抖", "就算一直发射": "就算一直發射", "会随便乱发喔": "會隨便亂發喔",
+        "她总是只让我看": "她總是只讓我看", "泡面也是只用一分钟": "泡麵也是只用一分鐘", "这可不是只唱一首歌": "這可不是只唱一首歌",
+        "明明是自己干的": "明明是自己幹的",
+        # 不能誤改的
+        "直发很好看": "直髮很好看", "她的乱发": "她的亂髮", "有只猫": "有隻貓", "他一只手": "他一隻手", "千钧一发": "千鈞一髮",
+    }.items():
+        assert postprocess(src, "s2twp", {}) == want
+
+
+def test_marvel_and_game_terms_e232():
+    from live_translator.config import load_glossary
+    from live_translator.translate.base import relevant_glossary
+    from live_translator.translate.postprocess import postprocess
+
+    g = load_glossary(None, "data/auto_glossary.yaml")
+
+    def hit(text):
+        return set(relevant_glossary(g, [text]).values())
+
+    assert "靈敏度" in hit("感度つかめてきました") and "靈敏度" not in hit("皆さんからの好感度")
+    assert "追逐戰" in hit("チェイス始まった!") and "追逐戰" not in hit("チェイスしろ!")
+    assert "浩克" not in hit("シーハルクかわいい") and "女浩克" in hit("シーハルクかわいい")
+    assert "萬磁王" in hit("どう考えてもマグニートが")
+    assert postprocess("肌肉棒子来碍事", "s2twp", {}) == "肌肉男來礙事"
+
+
+def test_subs_quality_repair_e233(tmp_path, monkeypatch):
+    """影片字幕也逐句檢查：重複停不下來的單獨重翻，還是壞就不顯示；不當後面句子的前文。"""
+    from live_translator.subtitles import youtube as yt
+    from live_translator.subtitles.formats import Cue
+
+    loop = "也多謝前先生大也謝謝" * 30
+
+    class Tr:
+        glossary = {}
+
+        def __init__(self, single):
+            self.single, self.ctx = single, []
+
+        def translate_batch(self, lines, ctx, lang):
+            self.ctx.append(list(ctx))
+            return [loop if "声前" in ln else "好的" for ln in lines]
+
+        def translate(self, line, ctx, lang):
+            return self.single
+
+    src = ["はい", "1声前さんダヤもありがとう", "うん", "そう"]
+    cues = [Cue(i, i + 1, t) for i, t in enumerate(src)]
+    tr = Tr("謝謝前先生的鑽石")
+    list(yt.translate_cues(cues, tr, batch_size=2))
+    assert [c.target for c in cues] == ["好的", "謝謝前先生的鑽石", "好的", "好的"]
+    assert all(loop not in t for c in tr.ctx for _s, t in c)
+    cues = [Cue(i, i + 1, t) for i, t in enumerate(src)]
+    list(yt.translate_cues(cues, Tr(loop), batch_size=2))
+    assert cues[1].target == "（翻譯失敗）"
+    # 笑聲、連喊不算壞掉
+    assert not yt.looks_broken("哈" * 30, "ははは") and not yt.looks_broken("不要" * 12, "やだ" * 12)
+    assert not yt.looks_broken("好想開啊。" * 4, "開けたい。開けたい。開けたい。")
+    assert yt.looks_broken("蝦子" * 150, "カニエビエビカニエビカニ")   # 原文有重複，但譯文長得離譜
+    # 舊快取裡壞掉的句子會重翻
+    monkeypatch.setattr(yt, "CACHE_DIR", tmp_path)
+    old = [Cue(0, 1, src[0], "好的"), Cue(1, 2, src[1], loop)]
+    yt.save_cache("AAAAAAAAAAA", "m", old, "ja")
+    out = yt.translate_video("AAAAAAAAAAA", Tr("謝謝前先生的鑽石"), "m")
+    assert [c.target for c in out] == ["好的", "謝謝前先生的鑽石"]
+
+
+def test_subs_diamond_words_e233():
+    from live_translator.subtitles.formats import Cue
+    from live_translator.subtitles.youtube import fix_auto_words
+
+    for src, want in {"ロゼさん大門ありがとう。": "ロゼさんダイヤモンドありがとう。", "せさん大ヤモンドありがとう": "せさんダイヤモンドありがとう",
+                      "ありくまさんダヤありがとう": "ありくまさんダイヤモンドありがとう", "ウィルソンさんありがとう": "ウィルソンさんありがとう",
+                      "大門さん、ありがとう": "大門さん、ありがとう", "ロゼさんダイヤモンドありがとう": "ロゼさんダイヤモンドありがとう"}.items():
+        assert fix_auto_words([Cue(0, 1, src)])[0].source == want
+
+
+def test_hair_vs_send_and_make_e235():
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {
+        "不明白发生了什么": "不明白發生了什麼", "不断发推文": "不斷發推文", "一直发呆": "一直發呆", "正在发消息": "正在發訊息",
+        "自家制的芝麻酱": "自家製的芝麻醬", "日本制造": "日本製造", "盐味干拌面": "鹽味乾拌麵", "煎蛋卷": "煎蛋捲",
+        # 真的是頭髮的不動
+        "白发的吹雪": "白髮的吹雪", "长发很漂亮": "長髮很漂亮", "发型不错": "髮型不錯", "头发": "頭髮", "染发": "染髮",
+        "千钧一发": "千鈞一髮", "我的发夹": "我的髮夾", "直发": "直髮", "银色短发": "銀色短髮", "绑头发": "綁頭髮", "控制住了": "控制住了", "限制": "限制",
+    }.items():
+        assert postprocess(src, "s2twp", {}) == want, src
+
+
+def test_bie_and_joined_outro_e236():
+    from live_translator.asr.filters import is_hallucination
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {"别着急别着急。": "別著急別著急。", "那就别着急了": "那就別著急了", "别嘴硬了！上啊！": "別嘴硬了！上啊！",
+                      "她在闹别扭": "她在鬧彆扭", "别别扭扭的": "彆彆扭扭的", "别的游戏": "別的遊戲"}.items():
+        assert postprocess(src, "s2twp", {}) == want
+    # 配樂段兩句片尾客套話連在一起
+    assert is_hallucination("ご視聴ありがとうございました!チャンネル登録よろしくね!")
+    assert not is_hallucination("ご視聴ありがとうございました!じゃあ次は歌枠でお会いしましょう!")
+    assert not is_hallucination("今日のゲーム楽しかった!チャンネル登録よろしくね!")
+
+
+def test_one_to_many_chars_e237():
+    from live_translator.translate.postprocess import postprocess
+
+    cases = {
+        "是这个吗？托格！": "是這個嗎？托格！", "佩克拉，奇托科！": "佩克拉，奇托科！", "我是托洛斯": "我是托洛斯",
+        "拜托你了": "拜託你了", "委托并送出": "委託並送出", "值得托付我": "值得託付我", "托千岁的福。": "託千歲的福。", "托你的福": "託你的福",
+        "海斗先生": "海斗先生", "战斗开始": "戰鬥開始", "回归自然吧": "回歸自然吧", "遇到倒霉事": "遇到倒楣事",
+        "来签个手机合约吧": "來簽個手機合約吧", "来抽签吧": "來抽籤吧", "中等长度的卷面！": "中等長度的捲麵！", "问卷发过来": "問卷發過來",
+        "不是只考一次吗？": "不是只考一次嗎？", "大多只把我当朋友": "大多只把我當朋友", "总是只让我看": "總是只讓我看",
+        "真的好小只": "真的好小隻", "有一只猫": "有一隻貓", "太聪明了吧？": "太聰明了吧？", "说明了一切": "說明了一切", "简单明了": "簡單明瞭", "了解了": "瞭解了", "那只玩偶": "那隻玩偶",
+    }
+    for src, want in cases.items():
+        assert postprocess(src, "s2twp", {}) == want, src
+
+
+def test_taiwan_wording_e238():
+    from live_translator.translate.postprocess import postprocess
+
+    for src, want in {"把帖子发到X上": "把貼文發到X上", "在X上发帖": "在X上發文", "发帖子": "發貼文", "写在评论区": "寫在留言區",
+                      "大阪的大妈": "大阪的阿姨", "伟大妈妈": "偉大媽媽", "这仨人关系真好": "這三人關係真好"}.items():
+        assert postprocess(src, "s2twp", {}) == want, src
+
+
+def test_refine_song_whole_e244():
+    """精聽：歌回的唱歌時段整段重聽，聊天的句子不動；標題不像歌回、或重聽字變少時沿用原本的（E244）。"""
+    from types import SimpleNamespace as N
+
+    import numpy as np
+
+    from live_translator.config import Config
+    from live_translator.refine import song_spans, transcribe_file
+
+    rng = np.random.default_rng(0)
+    talk = np.concatenate([np.r_[rng.normal(0, 0.05, 16000), np.zeros(16000)] for _ in range(20)])   # 說一秒停一秒
+    song = rng.normal(0, 0.05, 90 * 16000)                                                            # 持續有聲音
+    audio = np.concatenate([talk, song, talk]).astype(np.float32)
+    spans = song_spans(audio)
+    assert len(spans) == 1 and abs(spans[0][0] - 40) < 6 and abs(spans[0][1] - 130) < 6
+
+    class Model:
+        text = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん" * 2
+
+        def transcribe(self, a, vad_filter=True, **kw):
+            if vad_filter:
+                return iter([N(start=5, end=8, text="こんにちは皆さん", words=None, avg_logprob=-0.2),
+                             N(start=60, end=62, text="ラララ", words=None, avg_logprob=-0.2)]), None
+            return iter([N(start=20, end=26, text=self.text, words=None, avg_logprob=-0.2),
+                         N(start=40, end=46, text="聞き取れない部分", words=None, avg_logprob=-1.5)]), None
+
+    eng = N(model=Model(), hotwords={})
+
+    def run(mode, title):
+        cfg = Config({"asr": {"language": "ja"}, "refine": {"song_whole": mode, "retry_stuck": False}})
+        return [ln.source for ln in transcribe_file(audio, cfg, eng, titles=[(0.0, title)])]
+
+    assert run("auto", "【歌枠】うたうよ") == ["こんにちは皆さん", Model.text]
+    assert run("auto", "【雑談】おしゃべり") == ["こんにちは皆さん", "ラララ"]
+    assert run("on", "【雑談】おしゃべり") == ["こんにちは皆さん", Model.text]
+    assert run("off", "【歌枠】うたうよ") == ["こんにちは皆さん", "ラララ"]
+    Model.text = "お疲れ様でした"   # 聽不懂的歌只吐出幾個字：不採用
+    assert run("on", "") == ["こんにちは皆さん", "ラララ"]
+
+
+def test_whisper_token_cap():
+    """聽寫字數上限（I42）：依聲音長度限制，寫到上限才停的當作失控、丟掉；提示詞太長放不下時不設，避免報錯。"""
+    from types import SimpleNamespace as N
+
+    import numpy as np
+
+    from live_translator.asr.streamer import WhisperEngine
+
+    got = {}
+
+    class Model:
+        hf_tokenizer = N(encode=lambda t, add_special_tokens=False: N(ids=list(t.strip())))
+        tokens = 20
+
+        def transcribe(self, audio, **k):
+            got.update(k)
+            return iter([N(text="見せてくれよ!", tokens=[1] * self.tokens, compression_ratio=1.0,
+                           no_speech_prob=0.0, avg_logprob=-0.2)]), None
+
+    eng = object.__new__(WhisperEngine)
+    eng.cfg, eng.model, eng.hotwords, eng.current_lang = {}, Model(), {"ja": "あ" * 100}, "ja"
+    a = np.zeros(16000 * 12, np.float32)
+    assert eng.transcribe(a, True) == "見せてくれよ!" and got["max_new_tokens"] == 150
+    eng.model.tokens = 150
+    assert eng.transcribe(a, True) == ""
+    assert eng._token_cap(12, "い" * 223, "ja") is None     # 100＋223＋150 放不下
+    assert eng._token_cap(40, None, "ja") is None
+    eng.cfg = {"max_tokens_per_s": 0}                       # 0＝關閉，和以前一樣
+    assert eng.transcribe(a, True) == "見せてくれよ!" and got["max_new_tokens"] is None

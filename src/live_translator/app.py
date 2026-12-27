@@ -201,7 +201,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                                       stream_t, stream_t + (cue.mend - cue.mstart), cue.lang))
 
     state = {"live": False, "capturing": False, "tab_title": "",
-             "language": cfg.asr.get("language", "auto"), "save_gpu": False}
+             "language": cfg.asr.get("language", "auto"), "save_gpu": False, "speakers": False}
     # 上次打開了「省顯示卡模式」：在開始連線、載入模型之前就換好，平常的大模型才不會先被載入
     if not no_overlay and translator.can_save_gpu():
         from .user_state import load_state as _load_state
@@ -230,6 +230,9 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             title_hw["obj"].apply(r.engine, title if on else "")  # E105：換標題就換成員名字提示詞
         if on:
             append_meta(getattr(recognizer_holder.get("r"), "recorder", None), title)
+            if speakers_holder.get("s") is not None and title != speakers_holder.get("title"):
+                speakers_holder["s"].reset()   # 換一場：重新認人
+            speakers_holder["title"] = title
         if sleeper is not None:
             if not on:
                 sleeper.sleep(sleeper.grace)
@@ -309,6 +312,65 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         if screen_state["reader"] is not None:
             return   # 畫面翻譯中：翻譯模型由畫面翻譯的語言決定
         apply_listen_lang(translator, lang, load=not (sleeper and sleeper.asleep))
+
+    # ---- 分辨說話者（多人直播）----
+    speakers_cfg = cfg.get("speakers") or {}
+    speakers_holder: dict = {"s": None, "title": None}
+    speakers_lock = threading.Lock()
+
+    def on_speakers(on: bool) -> None:
+        """選單「分辨說話者」：記住選擇，在背景載入（第一次會先下載模型），不用重開程式。"""
+        from .user_state import save_state
+
+        state["speakers"] = on
+        save_state(speakers=on)
+        threading.Thread(target=apply_speakers, daemon=True).start()
+
+    def on_audio(t0: float, chunk) -> None:
+        s = speakers_holder["s"]
+        if s is not None:
+            s.feed(t0, chunk)
+
+    def on_turns(t0: float, t1: float):
+        s = speakers_holder["s"]
+        return s.ask_turns(t0, t1) if s is not None else None
+
+    def on_speaker_event(ev: SubtitleEvent) -> None:
+        s = speakers_holder["s"]
+        if s is not None:
+            s.on_event(ev)
+
+    def apply_speakers(quiet: bool = False) -> None:
+        with speakers_lock:   # 連點時排隊，每次都用最後的選擇
+            on, cur = state["speakers"], speakers_holder["s"]
+            if stop_event.is_set() or on == (cur is not None):
+                return
+            win = overlay_holder.get("win")
+            tell = win.notice if win is not None and not quiet else (lambda s: None)
+            if not on:
+                speakers_holder["s"] = None
+                cur.stop()
+                print("[speakers] 分辨說話者：關")
+                tell("分辨說話者：已關閉")
+                return
+            try:
+                from .asr.speakers import LiveSpeakers, ensure_model, model_path
+
+                if not model_path().exists():
+                    tell("第一次使用要下載分辨說話者的模型（約 65MB），下載好會再通知")
+                path = ensure_model(lambda s: print(f"[speakers] {s}"))
+                new = LiveSpeakers(path, bus.publish, threads=int(speakers_cfg.get("threads", 2)))
+                new.start()
+            except Exception as e:  # noqa: BLE001  分辨說話者開不起來不影響聽譯
+                print(f"[speakers] 無法啟動：{e!r}")
+                state["speakers"] = False
+                if win is not None:
+                    win.notice("分辨說話者無法啟動（模型下載或載入失敗），聽譯照常。可以稍後再開一次")
+                    win.bridge.speakers.emit(False)
+                return
+            speakers_holder["s"] = new
+            print("[speakers] 分辨說話者：開")
+            tell("分辨說話者：已開啟。聽到第二個人說話後，字幕前面會出現 ①②")
 
     save_gpu_lock = threading.Lock()
 
@@ -391,6 +453,12 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         srt_holder["logger"] = srt
         bus.subscribe(srt.on_event)
         print(f"[log] 字幕紀錄：{srt.path}")
+    bus.subscribe(on_speaker_event)
+    from .user_state import load_state as _ls
+
+    # 沒有視窗時（測試）只看設定檔；有視窗就用上次在選單的選擇
+    state["speakers"] = bool(speakers_cfg.get("enabled", False) if no_overlay
+                             else _ls().get("speakers", speakers_cfg.get("enabled", False)))
 
     def request_shutdown() -> None:
         """OrangeLiveTranslate.exe 要求關閉：走正常流程（寫完字幕紀錄、釋放模型）。"""
@@ -557,6 +625,14 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                 if state["capturing"]:   # 模型還在載入時就按了聽譯
                     append_meta(r.recorder, state["tab_title"])
             recognizer_holder["r"] = r
+            r.on_audio = on_audio
+            if speakers_cfg.get("split", True):
+                r.on_turns = on_turns
+            if state["speakers"]:
+                if no_overlay:
+                    apply_speakers(quiet=True)
+                else:
+                    threading.Thread(target=apply_speakers, args=(True,), daemon=True).start()
             if replay is not None:
                 r.on_tick = replay_tick
             worker.start()
@@ -597,6 +673,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         worker.stop()
         # 翻譯模型由 Ollama 常駐；程式關閉就請它立刻釋放顯示記憶體
         segmenter.flush()
+        if speakers_holder["s"] is not None:
+            speakers_holder["s"].stop()   # 把最後幾句標完再寫紀錄
         if srt_holder.get("logger"):
             srt_holder["logger"].flush()
         translator.unload()
@@ -624,6 +702,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                 print(f"\r\033[K[{ev.start:7.1f}s～{ev.end:7.1f}s] {tag}：{ev.source}  (+{lag:.1f}s)")
             elif ev.state == "translated":
                 print(f"\r\033[K           中：{ev.target}  (+{lag:.1f}s)")
+            elif ev.state == "speaker":
+                print(f"\r\033[K           說話者 {ev.speaker}（第 {ev.id} 句）")
 
         bus.subscribe(console)
         signal.signal(signal.SIGINT, lambda *_: stop_event.set())
@@ -693,6 +773,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     # 畫面翻譯：上次結束時開著，這次就接著讀同一塊區域（boot 看到就不載入語音辨識）
     if translator.can_save_gpu():
         win.setup_save_gpu(state["save_gpu"], on_save_gpu)
+    win.setup_speakers(state["speakers"], on_speakers)
     win.on_screen = on_screen
     win.on_screen_lang = on_screen_lang
     win.show_screen_lang(screen_lang())

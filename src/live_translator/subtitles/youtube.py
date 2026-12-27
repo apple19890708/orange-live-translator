@@ -8,6 +8,7 @@ from typing import Callable, Iterator
 
 from ..config import ROOT
 from ..translate.base import Translator
+from . import limits
 from .formats import _DIGITS, Cue, join_text, merge_short, parse_json3
 
 CACHE_DIR = ROOT / "cache" / "subs"
@@ -113,6 +114,17 @@ def fetch_subtitles(video_id: str, langs: tuple[str, ...] = ("ja", "en")
 RESEGMENT: bool | str = "sentence"
 
 
+# 唸抖內名單時，YouTube 自動字幕常把「ダイヤモンド」寫成「大門、大物、大ヤモンド、ダヤモ…」（12-25 E233，一支影片 163 句），
+# 譯成「謝謝大門」。只在「〇〇さん」後面、緊接「ありがとう」時才換
+_DIAMOND = re.compile(r"(?<=さん)(?:大(?:門ド?|物|問|ヤモンド|モンド|ヤ|ド)?|ダ(?:イ?ヤモ(?:ンド)?|モ(?:ンド)?|ヤ|門|ン)|台ド)(?=ありがとう)")
+
+
+def fix_auto_words(cues: list[Cue]) -> list[Cue]:
+    for c in cues:
+        c.source = _DIAMOND.sub("ダイヤモンド", c.source)
+    return cues
+
+
 def prepare_cues(raw, lang: str, auto: bool, already_zh: bool = False, resegment: bool | None = None) -> list[Cue]:
     """json3 原始字幕 → 要翻譯的句子（App 和 tuning/eval_subs.py 共用同一套處理）。"""
     cues = parse_json3(raw)
@@ -128,6 +140,8 @@ def prepare_cues(raw, lang: str, auto: bool, already_zh: bool = False, resegment
             cues = resegment_cues(cues)
         if mode == "sentence":
             cues = merge_sentences(cues)
+        if lang == "ja":
+            cues = fix_auto_words(cues)
     return cues
 
 
@@ -175,6 +189,44 @@ def resegment_cues(cues: list[Cue], max_tail: int = 8, max_gap: float = 1.0) -> 
 def _cache_path(video_id: str, model: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", model)
     return CACHE_DIR / f"{video_id}.{safe}.json"
+
+
+def _other_model_cache(video_id: str, model: str) -> dict | None:
+    """換過翻譯模型（例：省顯示卡模式）時，沿用另一個模型抓過的原文，不用再向 YouTube 抓一次。譯文要重翻。"""
+    mine = _cache_path(video_id, model)
+    for p in sorted(CACHE_DIR.glob(f"{video_id}.*.json"), key=lambda q: q.stat().st_mtime, reverse=True):
+        if p == mine:
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if data["cues"] and data.get("track"):
+                zh = data.get("lang") == "zh"
+                cues = [Cue(c["start"], c["end"], c["source"], c.get("target", "") if zh else "") for c in data["cues"]]
+                return {"cues": cues, "track": data["track"], "lang": data.get("lang", "ja")}
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _fetch_limited(video_id: str, check: Callable[[], None] | None) -> tuple[list[Cue], str, bool, str]:
+    """抓字幕，但控制次數（limits.py）：抓太多次會被 YouTube 當成機器人擋掉（12-24）。"""
+    lim = limits.shared()
+    kind = lim.remembered(video_id)
+    if kind:
+        raise (IsLive if kind == "live" else NoSubtitles)(video_id)
+    lim.before_fetch(check)
+    try:
+        out = fetch_subtitles(video_id)
+    except (IsLive, NoSubtitles) as e:
+        lim.remember(video_id, "live" if isinstance(e, IsLive) else "no_subs")
+        raise
+    except Exception as e:
+        if limits.is_block_error(e):
+            lim.blocked()
+            lim.check_blocked()
+        raise
+    lim.ok()
+    return out
 
 
 def load_cache(video_id: str, model: str) -> list[Cue] | None:
@@ -256,6 +308,36 @@ def translate_cues(cues: list[Cue], translator: Translator, batch_size: int = 12
         yield i, i + len(chunk), chunk
 
 
+_LOOP = re.compile(r"(.{4,}?)\1{3,}")
+_LOOP_SRC = re.compile(r"(.{2,}?)[、。！？!?\s]*\1")   # 原文本來就在重複（「やだやだ」「開けたい。開けたい。」），譯文跟著重複是正常的
+
+
+def looks_broken(target: str, source: str) -> bool:
+    """譯文陷入重複、長得離譜或吐出提示詞（E233：影片字幕曾有一句譯文重複到 572 字，塞滿畫面）。"""
+    from ..translate.quality import problems
+
+    m = _LOOP.search(target or "")   # 「哈哈哈哈…」只有一種字，是笑聲不是壞掉
+    return "leak" in problems(target, source) or bool(m and len(set(m[1])) > 1 and not _LOOP_SRC.search(source or ""))
+
+
+def _repair(translator: Translator, source: str, target: str, ctx: list[tuple[str, str]], lang: str) -> str:
+    """和即時字幕一樣檢查每一句（E233）：吐出提示詞、抄前文、重複、殘留假名就不帶前文單獨重翻。
+    還是壞掉：重複、太長的顯示「（翻譯失敗）」，不讓它留在畫面上、也不讓它變成後面句子的前文；殘留假名（多半是人名）照用。"""
+    from ..translate.quality import problems
+
+    keep = [v for k, v in (getattr(translator, "glossary", None) or {}).items() if k and v and k in source]
+    if not problems(target, source, ctx, keep) and not looks_broken(target, source):
+        return target
+    try:
+        alt = translator.translate(source, [], lang)
+    except Exception:  # noqa: BLE001  重翻失敗就看原本的能不能用
+        alt = ""
+    if alt and not looks_broken(alt, source) and (not problems(alt, source, [], keep) or looks_broken(target, source)
+                                                  or len(problems(alt, source, [], keep)) < len(problems(target, source, ctx, keep))):
+        return alt
+    return "（翻譯失敗）" if looks_broken(target, source) else target
+
+
 def _translate_chunk(translator: Translator, todo: list[Cue], ctx: list[tuple[str, str]], lang: str) -> bool:
     """回傳這批是否至少有翻出東西。"""
     if not todo:
@@ -263,16 +345,19 @@ def _translate_chunk(translator: Translator, todo: list[Cue], ctx: list[tuple[st
     for _attempt in range(2):
         try:
             targets = translator.translate_batch([c.source for c in todo], ctx, lang)
+            seen = list(ctx)
             for c, t in zip(todo, targets):
-                c.target = t
-                c.skip = not t   # 翻出來是空的（標點、語助詞）也算翻好了
+                c.target = _repair(translator, c.source, t, seen[-4:], lang) if t else t
+                c.skip = not c.target   # 翻出來是空的（標點、語助詞）也算翻好了
+                seen.append((c.source, c.target))
             return True
         except Exception as e:  # noqa: BLE001  模型偶爾回 500：重試一次，再逐句
             print(f"[subs] 一批翻譯失敗（{e!r}），重試")
     any_ok = False
     for c in todo:
         try:
-            c.target = translator.translate(c.source, ctx[-4:], lang)
+            t = translator.translate(c.source, ctx[-4:], lang)
+            c.target = _repair(translator, c.source, t, ctx[-4:], lang) if t else t
             c.skip = not c.target
             ctx.append((c.source, c.target))
             any_ok = True
@@ -284,9 +369,11 @@ def _translate_chunk(translator: Translator, todo: list[Cue], ctx: list[tuple[st
 def translate_video(url_or_id: str, translator: Translator, model_name: str,
                     on_progress: Callable[[int, int, list[Cue]], None] | None = None,
                     use_cache: bool = True,
-                    position: Callable[[], float | None] | None = None, batch_size: int = 12) -> list[Cue]:
+                    position: Callable[[], float | None] | None = None, batch_size: int = 12,
+                    check: Callable[[], None] | None = None) -> list[Cue]:
     """on_progress(已翻好句數, 總句數, 這次的字幕)。翻到一半的進度每批都存進快取，
-    重新整理或換影片回來時接著翻（11-26 使用者要求）。"""
+    重新整理或換影片回來時接著翻（11-26 使用者要求）。
+    check：等著向 YouTube 抓字幕時會一直呼叫，影片已經換掉就丟例外。"""
     vid = video_id_of(url_or_id)
     data = _read_cache(vid, model_name) if use_cache else None
     if data is not None:
@@ -302,6 +389,9 @@ def translate_video(url_or_id: str, translator: Translator, model_name: str,
             if len(cleaned) != len(cues) or any(a is not b for a, b in zip(cleaned, cues)):
                 cues = cleaned
                 data["complete"] = False
+            for c in cues:   # 舊快取裡重複到停不下來的譯文：清掉重翻（E233）
+                if c.target and c.target != "（翻譯失敗）" and looks_broken(c.target, c.source):
+                    c.target, data["complete"] = "", False
         done = sum(1 for c in cues if c.done)
         if on_progress:
             on_progress(done, len(cues), [c for c in cues if c.target])
@@ -309,8 +399,15 @@ def translate_video(url_or_id: str, translator: Translator, model_name: str,
             return cues
         print(f"[subs] {vid}：接著翻（已翻 {done}/{len(cues)} 句）")
     else:
-        cues, track, _, lang = fetch_subtitles(vid)
-        print(f"[subs] {vid}：使用字幕軌 {track}，共 {len(cues)} 句")
+        other = _other_model_cache(vid, model_name) if use_cache else None
+        if other:
+            cues, track, lang = other["cues"], other["track"], other["lang"]
+            print(f"[subs] {vid}：沿用之前抓過的字幕軌 {track}，共 {len(cues)} 句")
+        else:
+            cues, track, _, lang = _fetch_limited(vid, check)
+            print(f"[subs] {vid}：使用字幕軌 {track}，共 {len(cues)} 句")
+        if cues:   # 還沒翻就先存原文：翻譯模型出錯或中途換影片，下次不用重抓
+            save_cache(vid, model_name, cues, track, lang, complete=False)
     done = sum(1 for c in cues if c.done)
     try:
         for _start, _end, chunk in translate_cues(cues, translator, batch_size, lang=lang, position=position):

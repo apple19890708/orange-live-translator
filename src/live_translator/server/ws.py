@@ -12,7 +12,7 @@
   {"type":"translate", req, text}
   {"type":"set_language", lang}                                   auto / ja / en
   {"type":"set_engine", engine}                                   whisper / anime
-  {"type":"capture", on, title}                                    開始／停止送分頁聲音
+  {"type":"capture", on, title}                                    開始／停止送分頁聲音；聽譯中換影片會再送一次新標題
   {"type":"media_time", video_id, t, paused, rate, ad, seek}       聽譯中分頁的影片播放時間（依影片時間快取字幕）
   {"type":"hello", version}                                        擴充功能版本（連上就送；舊版不會送）
   {"type":"set_overlay", mode}                                     桌面字幕視窗：auto（只在聽譯時）／always／hidden
@@ -31,6 +31,7 @@ from typing import Any, Callable
 from websockets.asyncio.server import ServerConnection, serve
 
 from ..events import SubtitleEvent
+from ..translate.base import clean_title
 
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://", "http://127.0.0.1", "http://localhost")
 
@@ -99,6 +100,7 @@ class WSServer:
         self.ext_versions: dict[ServerConnection, str] = {}
         self.clients: set[ServerConnection] = set()
         self.audio_clients: set[ServerConnection] = set()
+        self._capture_title: dict[ServerConnection, str] = {}   # 聽譯中的連線 → 目前的標題（清理過）
         self.loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -118,7 +120,7 @@ class WSServer:
         self._ready.wait(5)
 
     def publish(self, ev: SubtitleEvent) -> None:
-        if ev.state == "drop":
+        if ev.state in ("drop", "speaker"):   # speaker：只給字幕視窗和紀錄補標是誰說的
             return
         self.broadcast(ev.to_dict())
 
@@ -205,8 +207,14 @@ class WSServer:
                     asyncio.create_task(self._translate(ws, msg))
                 elif t == "capture":
                     self.audio_clients.add(ws)
+                    on, title = bool(msg.get("on")), str(msg.get("title", ""))
+                    if on and self._capture_title.get(ws) == clean_title(title):
+                        continue   # 聽譯中只有通知數「(1)」變了，不是換影片
+                    self._capture_title.pop(ws, None)
+                    if on:
+                        self._capture_title[ws] = clean_title(title)
                     if self.on_capture:
-                        self.on_capture(bool(msg.get("on")), str(msg.get("title", ""))[:100])
+                        self.on_capture(on, title[:100])
                     ver = capture_version(msg.get("version"), self.ext_versions.get(ws), self.ext_versions.values())
                     if msg.get("on") and self.on_outdated and extension_outdated(ver):
                         self.on_outdated(ver)
@@ -230,6 +238,7 @@ class WSServer:
         finally:
             self.clients.discard(ws)
             self.ext_versions.pop(ws, None)
+            self._capture_title.pop(ws, None)
             self._want_video.pop(ws, None)   # 連線斷了：還在翻的影片字幕也停掉（翻好的部分已存快取）
             self._video_pos.pop(ws, None)
             if ws in self.audio_clients:
@@ -265,6 +274,7 @@ class WSServer:
         await self._send(ws, {"type": "video_cleared", "video_id": video_id})
 
     async def _load_video(self, ws, video_id: str) -> None:
+        from ..subtitles.limits import Blocked
         from ..subtitles.youtube import IsLive, NoSubtitles, translate_video
 
         if not self.translator or len(video_id) != 11:
@@ -286,11 +296,15 @@ class WSServer:
             vid, t = self._video_pos.get(ws, ("", 0.0))
             return t if vid == video_id else None
 
+        def check() -> None:   # 等著抓字幕時使用者換了影片：不抓
+            if stale():
+                raise VideoSwitched(video_id)
+
         def job():
             if stale():   # 排隊時已經換到別部影片
                 return None
             return translate_video(video_id, self.translator, self.model_name, on_progress=progress,
-                                   position=position)
+                                   position=position, check=check)
 
         finished = False
         self.subs_active += 1
@@ -309,6 +323,9 @@ class WSServer:
         except NoSubtitles:
             await self._send(ws, {"type": "video_error", "video_id": video_id, "reason": "no_subs",
                                   "message": "沒有日文字幕，改用即時聽譯"})
+        except Blocked as e:
+            print(f"[subs] {video_id}：{e}")
+            await self._send(ws, {"type": "video_error", "video_id": video_id, "reason": "blocked", "message": str(e)})
         except Exception as e:
             print(f"[subs] {video_id} 失敗：{e!r}")
             await self._send(ws, {"type": "video_error", "video_id": video_id, "reason": "error",

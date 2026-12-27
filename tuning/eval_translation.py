@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "src"))
 
-from run_cases import LOOKAHEAD_STATS, recognize, translate  # noqa: E402
+from run_cases import LOOKAHEAD_STATS, fix_seed, recognize, translate  # noqa: E402
 
 from live_translator.asr.streamer import build_engine  # noqa: E402
 from live_translator.audio.file_source import load_audio  # noqa: E402
@@ -206,6 +206,7 @@ def main() -> None:
     ap.add_argument("--asr-cache", action="store_true",
                     help="辨識結果存進 cache/asr_finals/ 重複使用（只改翻譯的實驗用；辨識設定、詞彙表、辨識程式一變就重算）")
     args = ap.parse_args()
+    fix_seed()
 
     cfg = load_config()
     for kv in args.set:

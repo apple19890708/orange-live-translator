@@ -51,10 +51,17 @@ _ICON = re.compile(r"^\s*X+\s*")   # 字幕旁的小圖示（南瓜的 ✕ 眼�
 
 def download(vid: str) -> tuple[Path, Path, dict]:
     """用 yt-dlp 指令下載（12-07：Python 介面下載影像會 403，指令列可以）。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import yt_gate
+
+    yt_gate.before_download()   # 一天最多 3 部、隔 2 小時，避免被 YouTube 擋（12-25）
     CACHE.mkdir(parents=True, exist_ok=True)
     for kind, fmt in (("video", "bv*[height<=720][ext=mp4]/bv*[height<=720]"), ("audio", "ba[ext=m4a]/ba")):
-        subprocess.run([str(YTDLP), "-q", "--no-warnings", "-f", fmt, "--write-info-json",
+        subprocess.run([str(YTDLP), "-q", "--no-warnings", *yt_gate.CLI_SLEEP, "-f", fmt, "--write-info-json",
                         "-o", str(CACHE / f"%(id)s.{kind}.%(ext)s"), "--", vid], check=False)
+        if not any(p.suffix in (".mp4", ".webm", ".m4a", ".opus") for p in CACHE.glob(f"{vid}.{kind}.*")):
+            yt_gate.refused()   # 4 小時後才能再試
+            raise SystemExit(f"{vid} 下載失敗，4 小時後才能再試")
     video = next(p for p in CACHE.glob(f"{vid}.video.*") if p.suffix in (".mp4", ".webm"))
     audio = next(p for p in CACHE.glob(f"{vid}.audio.*") if p.suffix in (".m4a", ".webm", ".opus"))
     info = json.loads((CACHE / f"{vid}.audio.info.json").read_text(encoding="utf-8"))

@@ -10,12 +10,15 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
+from difflib import SequenceMatcher
 from typing import Callable
 
 from ..events import SubtitleEvent
 from .base import Translator
 from .fillers import add_tail, live_wording
 from .quality import normalize_source, problems, wrong_numbers
+
+SONG_GAP = 40.0   # 唱歌時隔這麼多秒沒有歌詞，就當作換了一首
 
 _MEANINGFUL = re.compile(r"[\w぀-ヿ一-鿿]")
 
@@ -37,6 +40,10 @@ class TranslationWorker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_latency = 0.0
+        # 同一首歌重複的歌詞（副歌）沿用第一次的譯文。對整場聊天這樣做會變差（E43），所以只限標成唱歌的句子，
+        # 隔 SONG_GAP 秒沒有歌詞就當作換歌、清掉
+        self._song_lines: list[tuple[str, str]] = []
+        self._song_end = 0.0
         self._retracted: set[int] = set()
         self.check_numbers = True   # 數字譯錯時重翻（E198）；量測比較時可以關掉
         # 暫定譯文：句子講超過 partial_translate_s 秒、而且比上次翻的多出 partial_min_chars 個字才翻；0 = 關閉
@@ -92,6 +99,11 @@ class TranslationWorker:
             while len(batch) < 3 and self.q.qsize() >= 2:
                 try:
                     batch.append(self.q.get_nowait())
+                except queue.Empty:
+                    break
+            while batch[-1].more:   # 換人說話切開的幾句要一起翻，等它們到齊（辨識端是連著送的）
+                try:
+                    batch.append(self.q.get(timeout=0.5))
                 except queue.Empty:
                     break
             for item in self._translate(batch):
@@ -152,6 +164,8 @@ class TranslationWorker:
         todo = []
         for i, mt in enumerate(texts):
             hit = self.memory.get(normalize_source(mt)) if self.memory_size else None
+            if hit is None and batch[i].song:
+                hit = self._song_hit(batch[i], mt)
             if hit is not None:
                 targets[i], clean[i] = hit, True
             else:
@@ -181,13 +195,22 @@ class TranslationWorker:
                 targets[i], clean[i] = "（翻譯失敗）", False
         self.last_latency = time.perf_counter() - t0
         out = []
+        more = 0    # 上一筆放進前文的句子，後面還有幾句是同一句切開的
         for ev, mt, tgt, ok in zip(batch, texts, targets, clean):
             if ev.id in self._retracted:  # 翻譯途中被收回
                 continue
             if ok:
                 # 有問題的譯文（殘留假名、吐出提示詞、翻譯失敗）不放進前文和記憶，避免傳染給下一句
-                self.context.append((mt, tgt))
+                if more > ev.more and self.context:
+                    # 同一句切開的幾句在前文裡仍算一句，不然前文會變短、譯文變差（E248）
+                    a, b = self.context.pop()
+                    self.context.append((a + mt, b + tgt))
+                else:
+                    self.context.append((mt, tgt))
+                more = ev.more
                 self._remember(mt, tgt)
+                if ev.song and not any(s == mt for s, _ in self._song_lines):
+                    self._song_lines = (self._song_lines + [(mt, tgt)])[-80:]
             if not _MEANINGFUL.search(tgt or ""):
                 # 譯文只剩標點（例：「んんっ!」→「！？」）：沒有內容，從畫面收掉
                 out.append(SubtitleEvent(ev.id, "retract", ev.source, lang=ev.lang))
@@ -201,6 +224,18 @@ class TranslationWorker:
         """這句用到的詞彙表譯文。"""
         g = getattr(self.translator, "glossary", None) or {}
         return [v for k, v in g.items() if k and v and k in text]
+
+    def _song_hit(self, ev: SubtitleEvent, mt: str) -> str | None:
+        """這首歌前面唱過幾乎一樣的一句就回傳當時的譯文。"""
+        if ev.start - self._song_end > SONG_GAP or ev.start < self._song_end - SONG_GAP:
+            self._song_lines = []
+        self._song_end = ev.end
+        a = normalize_source(mt)
+        if len(a) < 6:
+            return None
+        best = max(((SequenceMatcher(None, a, normalize_source(s), autojunk=False).ratio(), t)
+                    for s, t in self._song_lines), default=(0.0, ""))
+        return best[1] if best[0] >= 0.9 else None
 
     def _remember(self, mt: str, tgt: str) -> None:
         if not self.memory_size:

@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE.parent / "scripts"))
 
 from eval_asr import cer, cer_ops, normalize  # noqa: E402
 from eval_translation import bench_title, set_value, title_hw_for  # noqa: E402
-from run_cases import REVISE_STATS, recognize  # noqa: E402
+from run_cases import REVISE_STATS, fix_seed, recognize  # noqa: E402
 
 from live_translator.asr.streamer import build_engine  # noqa: E402
 from live_translator.audio.file_source import load_audio  # noqa: E402
@@ -88,6 +88,7 @@ def main() -> None:
     ap.add_argument("--newtalent-only", action="store_true", help="只評新人組")
     ap.add_argument("--newtalent-en", action="store_true", help="只評英文新人組（benchmark/newtalent_en，只比英文字母）")
     args = ap.parse_args()
+    fix_seed()
     cfg = load_config()
     for kv in args.set:
         k, _, v = kv.partition("=")

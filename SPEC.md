@@ -207,7 +207,7 @@
 | `config.yaml` | 使用者覆蓋（只寫要改的） | 否 |
 | `glossary.example.yaml` | 共用詞彙表範本（`terms`、`corrections`） | 是 |
 | `glossary.yaml` | 使用者詞彙表（含常看主播用語） | 否 |
-| `user_state.json` | 選單上的選擇（辨識模型、省顯示卡模式） | 否 |
+| `user_state.json` | 選單上的選擇（辨識模型、省顯示卡模式、分辨說話者） | 否 |
 
 ## 9. 資源用量
 

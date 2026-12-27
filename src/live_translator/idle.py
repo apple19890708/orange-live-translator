@@ -130,7 +130,7 @@ class ModelSleeper:
                 return
             if slot.done.is_set():   # 上次載入失敗，這次重試
                 slot = r.engine = SleepingEngine(self.language(), self.listening)
-            self.notify("重新載入模型…（約 10 秒，這段時間的聲音會補翻）")
+            self.notify("重新載入模型…（約 5～10 秒，這段時間的聲音會補翻）")
             try:
                 new = self.make_engine()
                 new.set_language(self.language())   # 載入期間可能換了語言

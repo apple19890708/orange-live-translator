@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import ROOT
-from .events import SubtitleEvent
+from .events import SONG_NOTE_SOURCE, SubtitleEvent, speaker_tag
 from .subtitles.formats import _ts
 
 HOLD = 3  # 留在記憶體的句數
@@ -22,14 +22,20 @@ class SrtLogger:
         self.path = d / f"live-{datetime.now():%Y%m%d-%H%M%S}.srt"
         self.count = 0
         self._pending: list[SubtitleEvent] = []
+        self._speakers: dict[int, int] = {}   # 句子 id → 說話者（標示可能比譯文早到，也可能晚到）
         self._lock = threading.Lock()
 
     def on_event(self, ev: SubtitleEvent) -> None:
         with self._lock:
+            if ev.state == "speaker":
+                self._speakers[ev.id] = ev.speaker
+                while len(self._speakers) > 200:
+                    self._speakers.pop(next(iter(self._speakers)))
+                return
             if ev.state == "retract":
                 self._pending = [p for p in self._pending if p.id != ev.id]
                 return
-            if ev.state != "translated":
+            if ev.state != "translated" or ev.source == SONG_NOTE_SOURCE:   # 「♪ 歌曲中」只顯示，不進紀錄
                 return
             self._pending = [p for p in self._pending if p.id != ev.id] + [ev]
             self._pending.sort(key=lambda p: p.start)
@@ -44,6 +50,7 @@ class SrtLogger:
 
     def _write(self, ev: SubtitleEvent) -> None:
         self.count += 1
-        block = f"{self.count}\n{_ts(ev.start)} --> {_ts(ev.end)}\n{ev.target}\n{ev.source}\n\n"
+        who = speaker_tag(self._speakers.pop(ev.id, 0))
+        block = f"{self.count}\n{_ts(ev.start)} --> {_ts(ev.end)}\n{who}{ev.target}\n{ev.source}\n\n"
         with self.path.open("a", encoding="utf-8") as f:
             f.write(block)

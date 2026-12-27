@@ -43,9 +43,18 @@ asr:
   loud_min_prob: 0.05          # 配合 loud_rms：VAD 機率至少要這麼多（純音樂通常接近 0）
   rescue_s: 0                  # 偵測器沒反應時的補救（12-07）：激動大喊＋背景音效時 VAD 整段判成「沒人說話」（宙科そぴあ 36 秒整段漏掉）；音量 ≥ rescue_rms 連續這麼多秒，就當作開始說話交給 Whisper。0 = 關閉（E134：中文OCR組翻譯 −0.3，12-15 使用者決定維持關閉）
   rescue_rms: 0.05             # 配合 rescue_s：多大聲才算（和 loud_rms 同單位）
+  song_mode: auto              # 歌曲模式：歌回唱歌時放寬人聲偵測（輕柔的歌聲原本整段被當成沒人說話），並擋掉伴奏造成的亂編。
+                               # auto＝分頁標題像歌回（歌枠、KARAOKE、Singing…）而且聲音持續有伴奏才啟用，聊天不受影響（要開 title_hotwords）；
+                               # on＝不看標題；off＝關閉。沒拿來調整的 3 首歌：漏聽＋聽錯 42%→15%（12-25）
+  song_rescue_s: 0.5           # 唱歌時：有聲音持續幾秒就開始聽寫
+  song_rescue_rms: 0.005       # 唱歌時：多大聲才算有聲音
+  song_min_logprob: -0.8       # 唱歌時：辨識信心比這更低就當作聽不清楚，不顯示
+  song_note_s: 12              # 唱歌時這麼多秒都聽不出歌詞，顯示「♪ 歌曲中（聽不清楚歌詞）」，讓你知道程式沒壞；0 = 不顯示
   retry_sparse: false          # 定稿太稀疏（前文提示讓 Whisper 跳過句子開頭，I16）就不給前文重聽
   sparse_min_s: 5.0            # retry_sparse：句子至少幾秒才檢查
   sparse_chars_per_s: 3.0      # retry_sparse：每秒少於幾個字算太稀疏
+  max_tokens_per_s: 10         # 一句最多寫「30＋每秒幾個」字（token）：多人一起喊叫時 Whisper 會一直重複同樣的字，一卡 3～6 秒（I42）；
+                               # 正常說話最長的一句約 90 個，9～13 秒的句子上限是 120～160 個；0＝不限
 
 translate:
   provider: ollama             # ollama 或 openai（任何 OpenAI 相容 API，例如 OpenRouter）
@@ -111,7 +120,15 @@ refine:                        # 直播後精聽（run.bat refine 錄音.pcm）
   fill_margin_s: 1.0           #   重聽時前後多帶幾秒聲音
   fill_min_chars: 4            #   即時字幕一句少於幾個字（うん、へー）不算漏聽
   fill_skip_shouts: true       #   不補叫聲（わー、ウォーウォー、イテテテテ）：人工字幕通常不寫，補了只會多字
+  song_whole: auto             # 歌回裡偵測到在唱歌的時段，整段重聽（不先判斷哪裡有人聲、先調大聲）；輕柔的歌聲原本會整首漏掉。auto＝分頁標題像歌回才用、on＝不看標題、off＝關閉（E244）
+  song_dbfs: -22               #   唱歌時段重聽前調到多大聲（dBFS）
   translate_lookahead_s: 3     # 翻譯時把下一句（間隔幾秒內）一起給模型參考，看到後面才懂的句子翻得較好；翻譯量約多一倍，精聽不趕時間所以可以（chrF 三組各 +0.4～0.5，E118）；0 = 關閉
+
+speakers:                      # 分辨說話者（多人直播、聯動）：字幕前面標 ①②③，每個人一種顏色（E246）
+  enabled: false               # 預設關閉；在字幕視窗的選單「分辨說話者（多人直播用）」開關，選過就記住。第一次打開會下載模型（約 65MB）
+  threads: 2                   # 用幾個處理器執行緒（不用顯示卡）；平均約佔 0.3 個執行緒
+  split: true                  # 換人說話時把一句切成兩句（E248）：只切在句尾「。！？」，聽寫的字不變；要打開分辨說話者才有作用
+  refine: true                 # 直播後精聽也標（要先在選單開過一次、有模型才會標）；只有一個人說話時不會出現標示
 
 server:
   host: 127.0.0.1
@@ -143,7 +160,7 @@ screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊�
   # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 kha-white/manga-ocr-base（約 450MB）
 
 idle:                          # 沒在用就關閉語音辨識和翻譯模型，把顯示記憶體讓出來（只在 audio.source: tab 時）
-  release: true                # 影片字幕翻完、又沒在聽譯時立刻全部關閉；載入新影片或開始聽譯時自動重新載入（約 10 秒，期間的聲音會補翻）。false＝一直留著
+  release: true                # 影片字幕翻完、又沒在聽譯時立刻全部關閉；載入新影片或開始聽譯時自動重新載入（約 5～10 秒，期間的聲音會補翻）。false＝一直留著
   after_listen_sec: 60         # 停止聽譯幾秒後也關閉；這段時間內又按聽譯就不用重新載入
 
 update:

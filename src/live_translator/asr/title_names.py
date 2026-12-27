@@ -79,6 +79,10 @@ class TitleHotwords:
         self.added: list[str] = []
 
     def apply(self, engine, title: str) -> list[str]:
+        try:
+            engine.title = title   # 歌曲模式要看標題是不是歌回（asr/song.py）
+        except AttributeError:
+            pass
         hw = getattr(engine, "hotwords", None)
         if not isinstance(hw, dict):
             return []

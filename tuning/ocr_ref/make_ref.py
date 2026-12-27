@@ -52,14 +52,22 @@ def download(url: str, height: int = 720) -> tuple[Path, Path | None, dict]:
     """影像、聲音分開下載（不需要 ffmpeg 合併）。"""
     import yt_dlp
 
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import yt_gate
+
+    yt_gate.before_download()   # 一天最多 3 部、隔 2 小時，避免被 YouTube 擋（12-25）
     CACHE.mkdir(parents=True, exist_ok=True)
-    base = {"quiet": True, "noplaylist": True, "no_warnings": True, "noprogress": True}
-    with yt_dlp.YoutubeDL({**base, "format": f"bv*[height<={height}][ext=mp4]/bv*[height<={height}]",
-                           "outtmpl": str(CACHE / "%(id)s.video.%(ext)s")}) as y:
-        info = y.extract_info(url, download=True)
-        video = Path(y.prepare_filename(info))
-    with yt_dlp.YoutubeDL({**base, "format": "ba[ext=m4a]/ba", "outtmpl": str(CACHE / "%(id)s.audio.%(ext)s")}) as y:
-        audio = Path(y.prepare_filename(y.extract_info(url, download=True)))
+    base = {"quiet": True, "noplaylist": True, "no_warnings": True, "noprogress": True, **yt_gate.YDL_SLEEP}
+    try:
+        with yt_dlp.YoutubeDL({**base, "format": f"bv*[height<={height}][ext=mp4]/bv*[height<={height}]",
+                               "outtmpl": str(CACHE / "%(id)s.video.%(ext)s")}) as y:
+            info = y.extract_info(url, download=True)
+            video = Path(y.prepare_filename(info))
+        with yt_dlp.YoutubeDL({**base, "format": "ba[ext=m4a]/ba", "outtmpl": str(CACHE / "%(id)s.audio.%(ext)s")}) as y:
+            audio = Path(y.prepare_filename(y.extract_info(url, download=True)))
+    except yt_dlp.utils.DownloadError:
+        yt_gate.refused()   # 4 小時後才能再試
+        raise
     return video, audio, info
 
 

@@ -16,11 +16,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from ..events import speaker_color, speaker_mark, speaker_tag
 from ..refine import Line, read_live_srt
 from ..subtitles.formats import _ts
 
 SR = 16000
 BYTES_PER_SEC = SR * 2
+# 淺色背景用的說話者顏色（和字幕視窗同一個順序，顏色較深才看得清楚）
+SPEAKER_INK = ("#8A6100", "#0B6BA8", "#B3246B", "#2C7A1E", "#6B3FB0", "#A84A00", "#0B7566", "#55585F")
 MODES = {"both": "雙語", "source": "原文", "target": "譯文"}
 
 _TITLE_NOISE = re.compile(r"^\(\d+\)\s*|\s*-\s*YouTube\s*$")
@@ -94,8 +97,9 @@ def export_text(lines: list[Line], mode: str = "both", fmt: str = "srt") -> str:
         return f"{ln.target}\n{ln.source}" if ln.target and ln.target != ln.source else (ln.target or ln.source)
 
     if fmt == "srt":
-        return "\n".join(f"{i}\n{_ts(ln.start)} --> {_ts(ln.end)}\n{body(ln)}\n" for i, ln in enumerate(lines, 1))
-    return "\n\n".join(f"[{fmt_clock(ln.start)}] {body(ln)}" for ln in lines) + "\n"
+        return "\n".join(f"{i}\n{_ts(ln.start)} --> {_ts(ln.end)}\n{speaker_tag(ln.speaker)}{body(ln)}\n"
+                         for i, ln in enumerate(lines, 1))
+    return "\n\n".join(f"[{fmt_clock(ln.start)}] {speaker_tag(ln.speaker)}{body(ln)}" for ln in lines) + "\n"
 
 
 def fmt_clock(t: float) -> str:
@@ -420,6 +424,9 @@ def _build_window_class():
                 tgt = f"<span style='color:#15171C;font-size:16px;font-weight:bold'>{escape(ln.target)}</span>"
                 body = {"source": f"<span style='color:#15171C;font-size:15px'>{escape(ln.source)}</span>",
                         "target": tgt or src}.get(self.mode, f"{src}<br>{tgt}" if ln.target else src)
+                if ln.speaker:
+                    body = (f"<span style='color:{speaker_color(ln.speaker, SPEAKER_INK)};font-size:15px;font-weight:bold'>"
+                            f"{speaker_mark(ln.speaker)}</span>{body}")
                 item = QListWidgetItem()
                 item.setData(Qt.UserRole, len(self.rows))
                 item.setData(HTML, f"<table cellspacing='0'><tr><td style='color:#6B7080;font-size:12px;"

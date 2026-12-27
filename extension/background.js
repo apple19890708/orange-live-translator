@@ -149,6 +149,17 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabId === captureTabId) stopCapture();
 });
 
+// 聽譯中換影片：標題變了就告訴本機服務（標題是翻譯背景和人名提示，給錯會影響整場，I38）
+chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  if (!info.title || /^(\(\d+\)\s*)?(YouTube)?$/.test(info.title.trim())) return; // 換頁途中的暫時標題
+  if (captureTabId === null) { // 背景頁剛被重新啟動，狀態還沒讀回來
+    const { captureTabId: id } = await chrome.storage.session.get("captureTabId");
+    if (id != null) captureTabId = id;
+  }
+  if (tabId !== captureTabId) return;
+  chrome.runtime.sendMessage({ target: "offscreen", type: "title", title: info.title }).catch(() => {});
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.target === "offscreen") return false;
   if (msg.type === "startCapture") {

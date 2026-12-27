@@ -11,7 +11,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont, QIcon,
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLayout, QMenu, QPushButton,
                                QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget, QCheckBox)
 
-from ..events import SubtitleEvent
+from ..events import SubtitleEvent, speaker_color, speaker_mark
 from .toolbar import BAR_H, Toolbar
 
 
@@ -61,6 +61,7 @@ class _Bridge(QObject):
     update = Signal(str, str)
     screen = Signal(bool)
     notice = Signal(str)
+    speakers = Signal(bool)
 
 
 def _make_icon(size: int = 64) -> QIcon:
@@ -105,6 +106,7 @@ class HistoryWindow(QWidget):
             size = HISTORY_FONT[1]
         self.font_size = max(HISTORY_FONT[0], min(HISTORY_FONT[2], size))
         self._items: list[SubtitleEvent] = []
+        self._speakers: dict[int, int] = {}
         self._flagged: set[int] = set()
         # 開著字幕紀錄時先把字幕視窗藏起來（同樣的字不用看兩次，12-09 使用者）；OverlayWindow 設定 on_change
         self.on_change: Callable[[], None] | None = None
@@ -248,7 +250,7 @@ class HistoryWindow(QWidget):
             self.on_flag(int(s[5:]))
 
     @staticmethod
-    def _html(ev: SubtitleEvent, flagged: bool = False, small: int = 12) -> str:
+    def _html(ev: SubtitleEvent, flagged: bool = False, small: int = 12, speaker: int = 0) -> str:
         from html import escape
 
         tgt = escape(ev.target) if ev.state == "translated" else "<span style='color:#777'>翻譯中…</span>"
@@ -256,6 +258,8 @@ class HistoryWindow(QWidget):
         if ev.state == "translated":
             mark = (f" <span style='color:#E8552B;font-size:{small}px'>✓ 已標記</span>" if flagged else
                     f" <a href='flag:{ev.id}' style='color:#777;font-size:{small}px;text-decoration:none'>⚑ 這句怪怪的</a>")
+        if speaker:
+            tgt = f"<span style='color:{speaker_color(speaker)}'>{speaker_mark(speaker)}{tgt}</span>"
         return (f"<div style='margin-bottom:10px'><span style='color:#6a9fd8;font-size:{small}px'>"
                 f"{_fmt_time(ev.start)}</span> <span style='color:#aaa'>{escape(ev.source)}</span><br>"
                 f"<b>{tgt}</b>{mark}</div>")
@@ -264,12 +268,15 @@ class HistoryWindow(QWidget):
         small = max(9, round(self.font_size * 0.8))   # 時間、「這句怪怪的」跟著字的大小
         self._quiet = True   # setHtml 會把捲軸歸零，不是使用者捲的
         try:
-            self.view.setHtml("".join(self._html(e, e.id in self._flagged, small) for e in self._items))
+            self.view.setHtml("".join(self._html(e, e.id in self._flagged, small, self._speakers.get(e.id, 0))
+                                      for e in self._items))
         finally:
             self._quiet = False
 
-    def set_items(self, items: list[SubtitleEvent], flagged: set[int] | None = None) -> None:
+    def set_items(self, items: list[SubtitleEvent], flagged: set[int] | None = None,
+                  speakers: dict[int, int] | None = None) -> None:
         self._items = list(items)
+        self._speakers = dict(speakers or {})
         self._flagged = set(flagged or ())
         self._render()
         bar = self.view.verticalScrollBar()
@@ -358,6 +365,7 @@ class OverlayWindow(QWidget):
         self.items: "OrderedDict[int, SubtitleEvent]" = OrderedDict()
         # 字幕歷史（定稿、已翻譯），給滾輪往回看與「字幕紀錄」視窗用
         self.history: "OrderedDict[int, SubtitleEvent]" = OrderedDict()
+        self.speakers: dict[int, int] = {}    # 句子 id → 第幾個說話者（分辨說話者，標示會比字幕晚到）
         self.scroll = 0                       # 往回捲了幾句；0 = 顯示最新
         self.history_win: HistoryWindow | None = None
         self._scroll_timer = QTimer(self)
@@ -460,6 +468,7 @@ class OverlayWindow(QWidget):
         self.bridge.visibility.connect(self._apply_visibility_mode)
         self.bridge.update.connect(self._on_update)
         self.bridge.screen.connect(self._sync_screen)
+        self.bridge.speakers.connect(self._sync_speakers)
         self.update_url = ""
         # 畫面翻譯（讀遊戲對話框的字）：app.py 設定 on_screen(區域或 None)；區域存在 QSettings
         self.on_screen: Callable[[tuple | None], None] | None = None
@@ -582,6 +591,15 @@ class OverlayWindow(QWidget):
         self._render()
 
     def _on_event(self, ev: SubtitleEvent) -> None:
+        if ev.state == "speaker":   # 只補標是誰說的：不算新字幕，不重設自動隱藏
+            self.speakers[ev.id] = ev.speaker
+            while len(self.speakers) > 3000:
+                self.speakers.pop(next(iter(self.speakers)))
+            if ev.id in self.items or self.scroll > 0:
+                self._render()
+            if self.history_win is not None and self.history_win.isVisible():
+                self.history_win.set_items(list(self.history.values()), self.flagged, self.speakers)
+            return
         if ev.state == "retract":
             self.items.pop(ev.id, None)
         elif ev.state == "drop":
@@ -625,7 +643,7 @@ class OverlayWindow(QWidget):
         else:
             return
         if self.history_win is not None and self.history_win.isVisible():
-            self.history_win.set_items(list(self.history.values()), self.flagged)
+            self.history_win.set_items(list(self.history.values()), self.flagged, self.speakers)
 
     # ---- 滑鼠停在字幕上變淡 ----
     def _fade_to(self, value: float) -> None:
@@ -719,7 +737,8 @@ class OverlayWindow(QWidget):
             a.setChecked(abs(self.opacity - value) < 0.01)
             a.triggered.connect(lambda _=False, x=value: self.set_opacity(x))
         m.addSeparator()
-        for a in (self.act_source, self.act_idle, self.act_capture, self.act_through, self.act_save_gpu):
+        for a in (self.act_source, self.act_idle, self.act_capture, self.act_through, self.act_save_gpu,
+                  self.act_speakers):
             m.addAction(a)
         m.addSeparator()
         m.addAction("寬度恢復預設").triggered.connect(self.reset_width)
@@ -953,7 +972,7 @@ class OverlayWindow(QWidget):
             self.history_win.on_change = self._update_visible
         elif not self.history_win.isVisible():
             self.history_win._follow = True   # 重新打開：從最新的開始看
-        self.history_win.set_items(list(self.history.values()), self.flagged)
+        self.history_win.set_items(list(self.history.values()), self.flagged, self.speakers)
         self.history_win.show()
         self.history_win.raise_()
         self.history_win.activateWindow()
@@ -1001,8 +1020,9 @@ class OverlayWindow(QWidget):
                     t.setVisible(True)
                 else:
                     s.setStyleSheet("color:#c8c8c8;")
-                    t.setText(ev.target)
-                    t.setStyleSheet("color:#ffffff;")
+                    who = self.speakers.get(ev.id, 0)   # 多人直播：每個人一個編號＋顏色
+                    t.setText(speaker_mark(who) + ev.target)
+                    t.setStyleSheet(f"color:{speaker_color(who) if who else '#ffffff'};")
                     t.setVisible(True)
             else:
                 s.setVisible(False)
@@ -1110,7 +1130,7 @@ class OverlayWindow(QWidget):
         else:
             self._flash_status("沒辦法標記：設定裡關掉了字幕紀錄（log.save_srt）")
         if self.history_win is not None and self.history_win.isVisible():
-            self.history_win.set_items(list(self.history.values()), self.flagged)
+            self.history_win.set_items(list(self.history.values()), self.flagged, self.speakers)
         return ok
 
     def _flag_latest(self) -> None:
@@ -1185,6 +1205,12 @@ class OverlayWindow(QWidget):
         self.act_save_gpu.setVisible(False)
         self.act_save_gpu.toggled.connect(lambda on: self.on_save_gpu and self.on_save_gpu(on))
         self.menu.addAction(self.act_save_gpu)
+        # 分辨說話者：app.py 用 setup_speakers 打開
+        self.on_speakers: Callable[[bool], None] | None = None
+        self.act_speakers = QAction("分辨說話者（多人直播用）", self, checkable=True)
+        self.act_speakers.setVisible(False)
+        self.act_speakers.toggled.connect(lambda on: self.on_speakers and self.on_speakers(on))
+        self.menu.addAction(self.act_speakers)
         # 辨識模型選單：12-09 使用者要求拿掉 anime-whisper（動畫腔）後只剩 Whisper，不再顯示選單
         #（config 的 asr.engine 仍可指定其他引擎，給開發測試用）
         self.engine_actions: dict[str, QAction] = {}
@@ -1277,6 +1303,18 @@ class OverlayWindow(QWidget):
         self.act_save_gpu.setChecked(on)
         self.act_save_gpu.setVisible(True)
         self.on_save_gpu = callback
+
+    def setup_speakers(self, on: bool, callback: Callable[[bool], None]) -> None:
+        """顯示「分辨說話者」選項；on＝上次的選擇（只打勾，不觸發切換）。"""
+        self.act_speakers.setChecked(on)
+        self.act_speakers.setVisible(True)
+        self.on_speakers = callback
+
+    def _sync_speakers(self, on: bool) -> None:
+        """啟動失敗時把勾選改回來（不再觸發切換）。"""
+        self.act_speakers.blockSignals(True)
+        self.act_speakers.setChecked(on)
+        self.act_speakers.blockSignals(False)
 
     def notice(self, text: str) -> None:
         """執行緒安全：右下角跳出短通知。"""

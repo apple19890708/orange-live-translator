@@ -10,8 +10,10 @@ from typing import Callable
 import numpy as np
 
 from ..audio.capture import SAMPLE_RATE
-from ..events import SubtitleEvent
+from ..events import SONG_NOTE, SONG_NOTE_SOURCE, SubtitleEvent
 from .filters import clean_text, is_hallucination, looks_incomplete
+from .song import SongDetector, is_song_title, looks_babble
+from .speakers import split_words
 from .vad import SpeechDetector
 
 
@@ -87,6 +89,20 @@ class WhisperEngine:
         self.current_lang = best
         return best
 
+    def _token_cap(self, seconds: float, prompt: str | None, lang: str) -> int | None:
+        """這段聲音最多讓 Whisper 寫幾個字（token）；None＝不限（照模型上限，約三、四百個）。
+        大家一起喊叫時 Whisper 會一直重複同樣的字，寫到上限才停，一次卡 2.7 秒、重試再加倍（I42）。
+        正常說話最長的一句才 90 個（9～13 秒，12,888 句統計），上限留得很寬，只會擋到這種失控的情況。"""
+        rate = float(self.cfg.get("max_tokens_per_s", 10) or 0)
+        tok = getattr(self.model, "hf_tokenizer", None)
+        if rate <= 0 or tok is None or seconds > 30:
+            return None
+        cap = 30 + int(rate * seconds)
+        # 提示詞也算在模型的長度上限裡，放不下就不設（faster-whisper 會直接報錯）
+        used = sum(min(223, len(tok.encode(" " + t.strip(), add_special_tokens=False).ids))
+                   for t in (self.hotwords.get(lang), prompt) if t)
+        return cap if used + 8 + cap <= 448 else None
+
     def sentence_end(self, audio: np.ndarray, prompt: str | None, guard: float = 0.6) -> float | None:
         """快速辨識（含字的時間），回傳最後一個「。！？」結尾的時間點（秒）；離結尾太近或沒有則回傳 None。
         長句一直講不停時，用來切在句子結束的地方，而不是等到 12 秒硬切。"""
@@ -95,6 +111,7 @@ class WhisperEngine:
             audio, language=lang, beam_size=1, temperature=0.0,
             hotwords=self.hotwords.get(lang) or None, condition_on_previous_text=False,
             initial_prompt=prompt or None, vad_filter=False, word_timestamps=True,
+            max_new_tokens=self._token_cap(audio.size / SAMPLE_RATE, prompt, lang),
         )
         limit = audio.size / SAMPLE_RATE - guard
         words = [w for s in segments for w in (s.words or [])]
@@ -109,6 +126,7 @@ class WhisperEngine:
                    lang: str | None = None) -> str:
         lang = lang or self.current_lang
         audio = normalize_loudness(audio, self.cfg.get("normalize_dbfs"))
+        cap = self._token_cap(audio.size / SAMPLE_RATE, prompt, lang)
         segments, _info = self.model.transcribe(
             audio,
             language=lang,
@@ -125,16 +143,32 @@ class WhisperEngine:
             vad_filter=False,
             without_timestamps=True,
             no_speech_threshold=0.6,
+            max_new_tokens=cap,
         )
         texts = []
+        self.last_conf = (0.0, 0.0)   # (平均對數機率, 沒人說話的機率)：歌曲模式判斷聽不清楚用
         for s in segments:
             if s.no_speech_prob > 0.6 and s.avg_logprob < -1.0:
                 continue
-            if s.compression_ratio > 2.6:
+            if s.compression_ratio > 2.6 or (cap and len(s.tokens) >= cap):   # 一直重複、寫到上限才停的不要
                 continue
             texts.append(s.text)
+            self.last_conf = (s.avg_logprob, s.no_speech_prob)
         text = clean_text("".join(texts))
         return "" if is_hallucination(text) else text
+
+    def word_times(self, audio: np.ndarray, text: str, lang: str | None = None) -> list[tuple[str, float, float]]:
+        """已經聽寫好的文字，每個字是第幾秒說的：[(字, 開始, 結束)]。只對時間，不重新聽寫，文字不會變。"""
+        from faster_whisper.audio import pad_or_trim
+        from faster_whisper.tokenizer import Tokenizer
+
+        m = self.model
+        audio = normalize_loudness(audio, self.cfg.get("normalize_dbfs"))
+        feats = m.feature_extractor(audio)[..., :-1]
+        n = min(feats.shape[-1], m.feature_extractor.nb_max_frames)
+        tok = Tokenizer(m.hf_tokenizer, m.model.is_multilingual, task="transcribe", language=lang or self.current_lang)
+        found = m.find_alignment(tok, [tok.encode(text)], m.encode(pad_or_trim(feats)), n)
+        return [(w["word"], float(w["start"]), float(w["end"])) for w in (found[0] if found else [])]
 
     def transcribe_span(self, audio: np.ndarray, span: tuple[float, float], prompt: str | None = None,
                         lang: str | None = None) -> str:
@@ -292,6 +326,10 @@ class StreamingRecognizer:
         self.prompt_seed = str(cfg.get("prompt_seed", "") or "")
         self.recorder = None  # 有設定時，把收到的音訊存成 .pcm 方便事後重播比對
         self.stream_time = 0.0  # 已處理音訊的秒數
+        self.on_audio = None    # 每收到一段聲音呼叫一次 on_audio(開始秒數, 聲音)：分辨說話者用（暫停時不呼叫）
+        # 換人說話就切成兩句（E248）：on_turns(開始, 結束) 要馬上回傳一個函式，呼叫它才拿到這句裡誰輪流在說
+        # （asr/speakers.py 的 ask_turns）；None＝不切
+        self.on_turns = None
         self.on_tick = None     # 每處理一段聲音呼叫一次 on_tick(stream_time)（在辨識執行緒內）
         # 短句合併重聽：上一句很短、而且下一句緊接著開始時，兩句一起重新辨識。
         # 句子在一個字中間被切開時（例：「ライブイン台北」切成「ライブイン タイ」＋「ペイ…」），合在一起才聽得對。
@@ -308,6 +346,19 @@ class StreamingRecognizer:
         self.rescue_rms = float(cfg.get("rescue_rms", 0.05))
         self._rescued = False
         self.rescue_count = 0
+        # 歌曲模式（12-24）：歌回裡偵測到正在唱歌時，才用下面的補救設定。輕柔的歌聲 VAD 常整段判成沒人說話
+        # （巫てんり 四首歌漏掉四成到八成）；聊天時的行為完全不變。off＝關閉、auto＝看標題、on＝不看標題
+        self.song_mode = {"True": "on", "False": "off"}.get(str(cfg.get("song_mode", "off")), str(cfg.get("song_mode", "off")))
+        self.song_rescue_s = float(cfg.get("song_rescue_s", 0.5))
+        self.song_rescue_rms = float(cfg.get("song_rescue_rms", 0.005))
+        self.song_min_logprob = float(cfg.get("song_min_logprob", -0.8))       # 平均對數機率比這更低：當作聽不清楚
+        self.song_prompt_logprob = float(cfg.get("song_prompt_logprob", -0.5))  # 比這更低：顯示，但不當前文提示
+        self._song_last: deque[str] = deque(maxlen=3)
+        self.song_dropped = 0
+        self.song_note_s = float(cfg.get("song_note_s", 12))   # 唱歌時這麼久沒有字幕，就顯示「♪ 歌曲中」；0 = 不顯示
+        self._song_shown = 0.0
+        self.song = SongDetector()
+        self.singing = False
         # 定稿太稀疏就不給前文重聽：前文提示偶爾讓 Whisper 跳過句子開頭，只寫出最後一小段（I16）
         self.retry_sparse = bool(cfg.get("retry_sparse", False))
         self.sparse_min_s = float(cfg.get("sparse_min_s", 5.0))
@@ -336,6 +387,34 @@ class StreamingRecognizer:
             except Exception as e:
                 print(f"[asr] on_tick 錯誤：{e!r}")
 
+    def _update_song(self, chunk: np.ndarray, dur: float) -> None:
+        if self.song_mode == "off":
+            return
+        on = self.song.feed(chunk, dur)
+        self.singing = on and (self.song_mode == "on" or is_song_title(getattr(self.engine, "title", "")))
+
+    def _conf(self) -> float:
+        """剛剛那次辨識的平均對數機率（越接近 0 越有把握）。"""
+        return float(getattr(self.engine, "last_conf", (0.0, 0.0))[0])
+
+    def _check_song(self, audio: np.ndarray, text: str, lang: str) -> tuple[str, bool]:
+        """唱歌時擋掉亂編的字。伴奏大聲時 Whisper 會編出「早送り早送り」「Thank you.」，而且編過一次就會從前文提示
+        一直抄下去，整首歌都卡在同一個詞。可疑的句子先不帶前文重聽一次，還是可疑就不顯示。
+        回傳（文字, 可不可以當後面句子的前文提示）。"""
+        recent = list(self._song_last)
+        lp = self._conf()
+        if lp < self.song_min_logprob or looks_babble(text, recent):
+            text = self.engine.transcribe(audio, final=True, prompt=self.prompt_seed or None, lang=lang)
+            lp = self._conf()
+            if not text or lp < self.song_min_logprob or looks_babble(text, recent):
+                self._recent.clear()
+                self.song_dropped += 1
+                if text:
+                    self._song_last.append(text)
+                return "", False
+        self._song_last.append(text)
+        return text, lp >= self.song_prompt_logprob
+
     def _prompt(self) -> str:
         text = ""
         for s in reversed(self._recent):
@@ -345,6 +424,26 @@ class StreamingRecognizer:
         return (self.prompt_seed + text) if self.prompt_seed else text
 
     # ---- 延遲修正 ----
+    def _by_speaker(self, audio: np.ndarray, text: str, lang: str, who) -> list[tuple[str, float, float]]:
+        """這句中間換人說話，就切成好幾句：[(文字, 這句裡的開始秒, 結束秒)]；不用切就只有一句。
+        只在已經聽寫好的文字上切，不重新聽寫，字不會變。"""
+        whole = [(text, 0.0, audio.size / SAMPLE_RATE)]
+        if self.singing or not hasattr(self.engine, "word_times"):
+            return whole
+        try:
+            who = who()
+            if len(who) < 2:
+                return whole
+            parts = split_words(self.engine.word_times(audio, text, lang), who)
+        except Exception as e:  # noqa: BLE001  切不了就照原樣，不能影響字幕
+            print(f"[asr] 依說話者切句失敗：{e!r}")
+            return whole
+        if len(parts) < 2:
+            return whole
+        # 開頭結尾沿用整句的時間，中間用字的時間
+        return [(t, 0.0 if i == 0 else a, whole[0][2] if i == len(parts) - 1 else b)
+                for i, (t, a, b) in enumerate(parts)]
+
     def _keep_audio(self, t0: float, chunk: np.ndarray) -> None:
         if self.revise_after <= 0:
             return
@@ -451,6 +550,7 @@ class StreamingRecognizer:
                     self.merged_count = getattr(self, "merged_count", 0) + 1
                 # 換語言時，上一句的提示詞反而會誤導
                 prompt = self._prompt() if lang == prev_lang else None
+                who = self.on_turns(start_t, end_t) if self.on_turns is not None else None   # 和聽寫同時算
                 text = self.engine.transcribe(audio, final=True, prompt=prompt, lang=lang)
                 dur = audio.size / SAMPLE_RATE
                 if (self.retry_sparse and prompt and dur >= self.sparse_min_s
@@ -459,13 +559,25 @@ class StreamingRecognizer:
                     self.sparse_retries = getattr(self, "sparse_retries", 0) + 1
                     if len(alt) > 1.5 * len(text):
                         text = alt
+                keep_prompt = True
+                if self.singing and text:
+                    text, keep_prompt = self._check_song(audio, text, lang)
                 if text:
                     self._last_final = text
-                    self._recent.append(text)
+                    if keep_prompt:
+                        self._recent.append(text)
                     self._prev = {"id": eid, "audio": audio, "start": start_t, "end": end_t,
                                   "lang": lang, "text": text}
-                    self.on_event(SubtitleEvent(eid, "final", text, start=start_t, end=end_t, lang=lang))
-                    if self.revise_after > 0:
+                    self._song_shown = self.stream_time
+                    parts = (self._by_speaker(audio, text, lang, who) if who is not None
+                             else [(text, 0.0, end_t - start_t)])
+                    for i, (t, a, b) in enumerate(parts):
+                        pid = eid if i == 0 else self.alloc_id()
+                        self.on_event(SubtitleEvent(pid, "final", t, start=start_t + a, end=start_t + b, lang=lang,
+                                                    song=self.singing, more=len(parts) - 1 - i))
+                    if len(parts) > 1:
+                        self._prev = None   # 已經切開的句子不再合併、不做延遲修正
+                    elif self.revise_after > 0:
                         self._revs.append({"id": eid, "start": start_t, "end": end_t, "text": text,
                                            "prompt": prompt, "lang": lang})
                 else:
@@ -474,7 +586,13 @@ class StreamingRecognizer:
                         self.on_event(SubtitleEvent(p["id"], "final", p["text"], start=p["start"],
                                                     end=p["end"], lang=p["lang"]))
                     self._prev = None
-                    self.on_event(SubtitleEvent(eid, "drop", ""))
+                    if self.singing and self.song_note_s > 0 and self.stream_time - self._song_shown >= self.song_note_s:
+                        # 有歌聲但聽不出歌詞：讓使用者知道程式沒壞（I37）
+                        self._song_shown = self.stream_time
+                        self.on_event(SubtitleEvent(eid, "translated", SONG_NOTE_SOURCE, SONG_NOTE,
+                                                    start_t, end_t, lang))
+                    else:
+                        self.on_event(SubtitleEvent(eid, "drop", ""))
             else:
                 self.on_event(SubtitleEvent(eid, "drop", ""))
             pause_checked = holding = soft_checked = False
@@ -516,11 +634,16 @@ class StreamingRecognizer:
 
             dur = chunk.size / SAMPLE_RATE
             self._keep_audio(self.stream_time, chunk)
+            if self.on_audio is not None:
+                self.on_audio(self.stream_time, chunk)
             self.stream_time += dur
             self._tick()
             if self._revs:
                 self._revise_due()
             p = self.vad.feed(chunk)
+            self._update_song(chunk, dur)
+            rescue_s = self.song_rescue_s if self.singing else self.rescue_s
+            rescue_rms = self.song_rescue_rms if self.singing else self.rescue_rms
 
             if not in_speech:
                 preroll.append(chunk)
@@ -538,8 +661,8 @@ class StreamingRecognizer:
                     silence = 0.0
                     last_partial = time.monotonic()
                     rescue_buf, rescue_len, rescue_gap = [], 0, 0.0
-                elif self.rescue_s > 0:
-                    if float(np.sqrt(np.mean(chunk * chunk))) >= self.rescue_rms:
+                elif rescue_s > 0:
+                    if float(np.sqrt(np.mean(chunk * chunk))) >= rescue_rms:
                         rescue_gap = 0.0
                     else:
                         rescue_gap += dur
@@ -548,7 +671,7 @@ class StreamingRecognizer:
                     else:
                         rescue_buf.append(chunk)
                         rescue_len += chunk.size
-                    if rescue_len / SAMPLE_RATE >= self.rescue_s:
+                    if rescue_len / SAMPLE_RATE >= rescue_s:
                         in_speech = True
                         self._rescued = True
                         self.rescue_count += 1
@@ -566,7 +689,7 @@ class StreamingRecognizer:
             buf_len += chunk.size
             loud = (self.loud_rms > 0 and p >= self.loud_min_prob
                     and float(np.sqrt(np.mean(chunk * chunk))) >= self.loud_rms)
-            if self._rescued and float(np.sqrt(np.mean(chunk * chunk))) >= self.rescue_rms:
+            if self._rescued and float(np.sqrt(np.mean(chunk * chunk))) >= rescue_rms:
                 loud = True   # 補救開始的句子：偵測器一直給 0，改看音量
             # 「還在說話」：連續偵測另外有門檻與取法（vad_end_threshold、vad_keep），其他偵測器就用同一個機率
             keep = getattr(self.vad, "keep", p)
@@ -617,6 +740,9 @@ class StreamingRecognizer:
                 if speech >= self.min_speech:
                     text = self.engine.transcribe(np.concatenate(buf), final=False,
                                                   prompt=self._prompt())
+                    if text and self.singing and (self._conf() < self.song_min_logprob
+                                                  or looks_babble(text, self._song_last)):
+                        text = ""   # 唱歌時聽不清楚的暫定字幕也不顯示
                     if text:
                         self.on_event(SubtitleEvent(self._next_id, "partial", text,
                                                     start=utt_start, end=self.stream_time))

@@ -13,6 +13,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     );
     return true;
   }
+  if (msg.type === "title") { // 聽譯中的分頁換了影片
+    if (ws && ws.readyState === WebSocket.OPEN) sendCapture(ws, msg.title);
+    return false;
+  }
   if (msg.type === "stop") {
     stop();
     reply({ ok: true });
@@ -20,15 +24,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   return false;
 });
 
+function sendCapture(s, title) {
+  // 帶上版本：本機服務靠它判斷擴充功能是不是舊版（這條連線不會送 hello）
+  let version = "";
+  try { version = chrome.runtime.getManifest().version; } catch (_) {}
+  s.send(JSON.stringify({ type: "capture", on: true, title, version }));
+}
+
 function openSocket(url, title) {
   return new Promise((resolve, reject) => {
     const s = new WebSocket(url);
     s.binaryType = "arraybuffer";
     s.onopen = () => {
-      // 帶上版本：本機服務靠它判斷擴充功能是不是舊版（這條連線不會送 hello）
-      let version = "";
-      try { version = chrome.runtime.getManifest().version; } catch (_) {}
-      s.send(JSON.stringify({ type: "capture", on: true, title, version }));
+      sendCapture(s, title);
       resolve(s);
     };
     s.onerror = () => reject(new Error("連不到本機服務，請先執行 run.bat"));

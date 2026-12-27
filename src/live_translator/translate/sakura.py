@@ -10,7 +10,7 @@ from typing import Sequence
 
 from .base import glossary_for, relevant_glossary
 from .hymt import _PUNCT, strayed
-from .names import keep_names, protect, restore
+from .names import _KANA_ONLY, keep_names, protect, restore, romaji
 from .ollama import OllamaTranslator
 from .postprocess import _THINK_RE, postprocess, to_traditional
 
@@ -94,7 +94,20 @@ class SakuraTranslator(OllamaTranslator):
         if (alt and len(self._missed_terms(text, alt)) < len(missed)
                 and not strayed(text, alt, context) and not too_short(text, alt)):
             return alt
-        return out
+        return self._by_placeholder(text, context, missed) or out
+
+    def _by_placeholder(self, text: str, context: Sequence[tuple[str, str]], missed: dict[str, str]) -> str:
+        """換成中文、英文再翻還是漏掉的假名詞（フランフラン→「弗朗(N=18)蘭(N=18)」「弗朗索瓦」）：
+        換成全大寫羅馬字佔位再翻，翻完換回詞彙表的譯文（和 names.py 保留人名同一招）。佔位沒原樣出現就放棄，回傳空字串（E230）。"""
+        names = [(k, romaji(k), v) for k, v in missed.items() if _KANA_ONLY.match(k) and len(romaji(k)) >= 4]
+        src, used = protect(text, sorted(names, key=lambda x: -len(x[0])))
+        if not used:
+            return ""
+        alt = self._translate_once(src, context)
+        if any(not re.search(re.escape(ph), alt, re.I) for ph, _v in used):
+            return ""
+        alt = restore(alt, used)
+        return "" if strayed(text, alt, context) or too_short(text, alt) else alt
 
     def _translate_once(self, text: str, context: Sequence[tuple[str, str]]) -> str:
         # 保留原文的人名先換成羅馬字佔位，否則會被音譯（ウタノ→烏塔諾，names.py）

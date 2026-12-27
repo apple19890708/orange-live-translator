@@ -62,6 +62,13 @@ def with_warmup(audio: np.ndarray, warm: np.ndarray) -> tuple[np.ndarray, float]
 REVISE_STATS = {"checked": 0, "changed": 0}
 
 
+def fix_seed() -> None:
+    """定稿聽不清楚時 Whisper 會抽樣重猜；固定種子後，同一設定、同樣順序重跑的結果完全相同（12-25，E229）。"""
+    import ctranslate2
+
+    ctranslate2.set_random_seed(1234)
+
+
 def recognize(audio: np.ndarray, cfg, engine, corrections) -> list[SubtitleEvent]:
     """跑辨識＋修正清單＋重新斷句，回傳依時間排序的定稿句子。"""
     finals: dict[int, SubtitleEvent] = {}
@@ -195,6 +202,7 @@ def main() -> None:
     ap.add_argument("--set", action="append", default=[], help="臨時改設定，例：translate.model=qwen3:8b")
     ap.add_argument("--warmup", type=float, default=0, help="長時間串流模式：案例前先接幾秒暖身錄音（只檢查案例那段）")
     args = ap.parse_args()
+    fix_seed()
 
     cases = yaml.safe_load((HERE / "cases" / "cases.yaml").read_text(encoding="utf-8"))
     if args.ids:

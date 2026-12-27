@@ -19,7 +19,7 @@ import numpy as np
 
 from .asr.filters import clean_text, is_hallucination
 from .config import apply_corrections, load_config, load_corrections, load_glossary
-from .events import SubtitleEvent
+from .events import SubtitleEvent, speaker_tag
 from .segmenter import split_sentences
 from .subtitles.formats import _ts
 
@@ -30,10 +30,13 @@ class Line:
     end: float
     source: str
     target: str = ""
+    speaker: int = 0   # 第幾個說話者（寫法同 SubtitleEvent.speaker）；0＝不知道或只有一個人
 
 
-def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: list[Line] | None = None) -> list[Line]:
-    """離線辨識整段音訊，回傳依句號切好的句子。live＝同一場的即時字幕（refine.fill_from_live 用來補漏聽）。"""
+def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: list[Line] | None = None,
+                    titles: list[tuple[float, str]] | None = None) -> list[Line]:
+    """離線辨識整段音訊，回傳依句號切好的句子。live＝同一場的即時字幕（refine.fill_from_live 用來補漏聽）。
+    titles＝錄音旁 .meta.json 的（秒數, 分頁標題），refine.song_whole: auto 用來判斷是不是歌回。"""
     from .asr.streamer import WhisperEngine
 
     rcfg = dict(cfg.get("refine") or {})
@@ -49,6 +52,69 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: li
         lines = _fill_live_gaps(audio, engine, rcfg, lang, lines, live)
     if rcfg.get("collapse_repeats", True):
         lines = collapse_repeats(lines)
+    mode = str(rcfg.get("song_whole", "off"))
+    if mode in ("auto", "on", "True"):
+        lines = _relisten_songs(audio, engine, rcfg, lang, lines, None if mode != "auto" else titles or [])
+    return lines
+
+
+def song_spans(audio: np.ndarray, lead: float = 8.0, tail: float = 5.0, join: float = 15.0,
+               shortest: float = 40.0) -> list[tuple[float, float]]:
+    """在唱歌的時段（秒）。偵測和即時模式相同（asr/song.py），看的是「最近 10 秒」，
+    所以開始往前推 lead 秒、結束往前收 tail 秒；間隔不到 join 秒的合併，不到 shortest 秒的不算一首歌。"""
+    from .asr.song import SongDetector
+
+    step, det, start = 512, SongDetector(), None
+    spans: list[list[float]] = []
+
+    def add(a: float, b: float) -> None:
+        if spans and a - spans[-1][1] < join:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+
+    for i in range(0, audio.size - step + 1, step):
+        on, t = det.feed(audio[i:i + step], step / 16000), (i + step) / 16000
+        if on and start is None:
+            start = max(0.0, t - lead)
+        elif not on and start is not None:
+            add(start, max(start, t - tail))
+            start = None
+    if start is not None:
+        add(start, audio.size / 16000)
+    return [(a, b) for a, b in spans if b - a >= shortest]
+
+
+def _relisten_songs(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[Line],
+                    titles: list[tuple[float, str]] | None) -> list[Line]:
+    """歌曲時段整段重聽：不用 VAD、不沿用前文、先調大聲（E244）。VAD 常把輕柔的歌聲整首判成沒人說話，
+    精聽整首漏掉。聊天時段的句子完全不動。titles=None：不看標題。"""
+    from .asr.song import is_song_title, looks_babble
+
+    if titles is not None and not any(is_song_title(t) for _, t in titles):
+        return lines
+    dbfs = float(rcfg.get("song_dbfs", -22))
+    for a, b in song_spans(audio):
+        if titles is not None:
+            from .overlay.records import title_at
+
+            if not is_song_title(title_at(titles, (a + b) / 2) or ""):
+                continue
+        seg = audio[int(a * 16000):int(b * 16000)]
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        seg = (seg * min(8.0, 10 ** (dbfs / 20) / max(1e-4, rms))).astype(np.float32)
+        new: list[Line] = []
+        for ln in _transcribe(seg, engine, rcfg, lang, False, offset=a, vad=False, min_logprob=-0.8):
+            if a <= (ln.start + ln.end) / 2 <= b and not looks_babble(ln.source, [n.source for n in new[-3:]]):
+                new.append(ln)
+        old = [ln for ln in lines if a <= (ln.start + ln.end) / 2 <= b]
+        # 重聽反而少很多字，或平均每秒不到 0.8 個字：聽不懂的歌（搖滾實測每秒約 0.4 字，而且一半是亂編；
+        # 聽得懂的歌約 1.3 字以上），保留原本的
+        n_new = sum(_norm_len(n.source) for n in new)
+        if n_new < 0.8 * (b - a) or n_new < 0.7 * sum(_norm_len(o.source) for o in old):
+            continue
+        drop = {id(o) for o in old}
+        lines = sorted([ln for ln in lines if id(ln) not in drop] + new, key=lambda ln: ln.start)
     return lines
 
 
@@ -127,7 +193,7 @@ def collapse_repeats(lines: list[Line], min_run: int = 4, min_chars: int = 6) ->
 
 
 def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, progress=None,
-                offset: float = 0.0) -> list[Line]:
+                offset: float = 0.0, vad: bool = True, min_logprob: float | None = None) -> list[Line]:
     # 實測（tuning/experiments.md E50）：整段離線辨識時，提示詞與範例句都會引發幻聽迴圈（CER 51～361%），預設關閉
     hotwords = engine.hotwords.get(lang) if rcfg.get("hotwords", False) else None
     seed = rcfg.get("seed", 1234)
@@ -144,7 +210,7 @@ def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, pr
         condition_on_previous_text=cond,
         initial_prompt=rcfg.get("initial_prompt") or None,
         hotwords=hotwords or None,
-        vad_filter=True,
+        vad_filter=vad,
         vad_parameters={"min_silence_duration_ms": int(rcfg.get("vad_min_silence_ms", 500)),
                         "threshold": float(rcfg.get("vad_threshold", 0.5)),
                         "speech_pad_ms": int(rcfg.get("vad_speech_pad_ms", 400))},
@@ -159,6 +225,8 @@ def _transcribe(audio: np.ndarray, engine, rcfg: dict, lang: str, cond: bool, pr
     lines: list[Line] = []
     total = audio.size / 16000
     for s in segments:
+        if min_logprob is not None and s.avg_logprob < min_logprob:
+            continue
         if progress:
             progress(min(s.end, total), total)   # Whisper 的時間戳偶爾超過錄音長度，進度不要超過 100%
         words = list(s.words or [])
@@ -286,11 +354,12 @@ def _translate_with_next(translator, src: str, nxt: str, context) -> str:
 def write_srt(lines: list[Line], path: Path) -> None:
     blocks = []
     for i, ln in enumerate(lines, 1):
-        text = f"{ln.target}\n{ln.source}" if ln.target else ln.source
+        text = speaker_tag(ln.speaker) + (f"{ln.target}\n{ln.source}" if ln.target else ln.source)
         blocks.append(f"{i}\n{_ts(ln.start)} --> {_ts(ln.end)}\n{text}\n")
     path.write_text("\n".join(blocks), encoding="utf-8")
 
 
+_SPEAKER = re.compile("^說話者([1-8](?:、[1-8])?)：")
 _SRT_TIME = re.compile(r"(\d+):(\d+):(\d+),(\d+)\s*-->\s*(\d+):(\d+):(\d+),(\d+)")
 
 
@@ -308,7 +377,12 @@ def read_live_srt(path: Path) -> list[Line]:
         start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
         end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
         target, source = (rows[2], rows[3]) if len(rows) >= 4 else ("", rows[2])
-        out.append(Line(start, end, source, target))
+        who = _SPEAKER.match(target or source)
+        if who and target:
+            target = target[who.end():]
+        elif who:
+            source = source[who.end():]
+        out.append(Line(start, end, source, target, int(who.group(1).replace("、", "")) if who else 0))
     return out
 
 
@@ -379,6 +453,22 @@ def write_report(path: Path, src: Path, refined: list[Line], live: list[Line] | 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def label_speakers(audio: np.ndarray, lines: list[Line], cfg) -> None:
+    """標出每句是第幾個人說的（只有一個人就不標）。要先在字幕視窗的選單開過「分辨說話者」（那時才下載模型）。"""
+    from .asr.speakers import label_lines, model_path
+
+    if not lines or not (cfg.get("speakers") or {}).get("refine", True) or not model_path().exists():
+        return
+    try:
+        nums = label_lines(audio, [(ln.start, ln.end) for ln in lines], model_path())
+    except Exception as e:  # noqa: BLE001  分辨失敗就不標，字幕照常輸出
+        print(f"[refine] 分辨說話者失敗：{e!r}")
+        return
+    for ln, n in zip(lines, nums):
+        ln.speaker = n
+    print(f"[refine] 說話者：{len(set(''.join(str(n) for n in nums)) - {'0'}) or 1} 人")
+
+
 def run_refine(src: str, config_path: str | None = None, translate: bool = True) -> Path:
     from .asr.streamer import WhisperEngine
     from .audio.file_source import load_audio
@@ -398,19 +488,21 @@ def run_refine(src: str, config_path: str | None = None, translate: bool = True)
 
     live_srt = path.with_suffix(".srt")
     live = read_live_srt(live_srt) if live_srt.exists() else None
-    lines = transcribe_file(audio, cfg, engine, progress, live)
+    from .overlay.records import read_titles
+
+    titles = read_titles(path.with_suffix(".meta.json"))
+    lines = transcribe_file(audio, cfg, engine, progress, live, titles)
     print()
     for ln in lines:
         ln.source = apply_corrections(ln.source, corrections)
     engine.close()
+    label_speakers(audio, lines, cfg)
     if translate:
         from .translate import build_translator
 
         translator = build_translator(cfg.translate, glossary)
         print(f"[refine] 翻譯 {len(lines)} 句…")
-        from .overlay.records import read_titles
-
-        translate_lines(lines, translator, cfg, read_titles(path.with_suffix(".meta.json")))
+        translate_lines(lines, translator, cfg, titles)
         translator.unload()
     out_srt = path.with_suffix(".refined.srt")
     write_srt(lines, out_srt)

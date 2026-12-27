@@ -14,7 +14,7 @@
     cueKeys: new Map(),  // 去重：同一句重送（重新連線、接著翻）時只更新譯文，不重複加
     total: 0,
     translated: 0,       // 已翻好的句數（伺服器算的）
-    subsState: "idle",   // idle / loading / ready / live / none / error
+    subsState: "idle",   // idle / loading / ready / live / none / blocked / error
     subsMessage: "",
     capturing: false,    // 這個分頁正在被聽譯
     serverLive: false,   // 浮動視窗正在顯示即時聽譯（有分頁在聽譯，或聽的是系統聲音）
@@ -80,7 +80,7 @@
         break;
       case "video_error":
         if (msg.video_id !== S.videoId) return;
-        S.subsState = msg.reason === "live" ? "live" : msg.reason === "no_subs" ? "none" : "error";
+        S.subsState = msg.reason === "live" ? "live" : msg.reason === "no_subs" ? "none" : msg.reason === "blocked" ? "blocked" : "error";
         S.subsMessage = msg.message || "";
         break;
     }
@@ -230,6 +230,7 @@
     switch (S.subsState) {
       case "none": return [`這部影片沒有日文字幕 → 按 ${CAPTURE_KEY}（或工具列的 Orange 圖示）開始即時聽譯`, 10000];
       case "live": return [`直播中，沒有字幕可以先翻 → 按 ${CAPTURE_KEY}（或工具列的 Orange 圖示）開始即時聽譯`, 10000];
+      case "blocked": return [`${S.subsMessage}（按 ${CAPTURE_KEY} 開始）`, 15000];
       case "error": return ["影片字幕翻譯中斷（翻好的已保留）→ 按 Orange 圖示 →「繼續翻譯影片字幕」", 15000];
       case "ready":
         if (S.total && S.translated < S.total) {
