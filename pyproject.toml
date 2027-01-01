@@ -22,7 +22,7 @@ dependencies = [
 dev = ["pytest"]
 # anime-whisper 辨識模型需要（PyTorch 請用 CUDA 版：pip install torch --index-url https://download.pytorch.org/whl/cu128）
 anime = ["torch", "transformers>=4.45", "accelerate"]
-# 畫面翻譯（讀遊戲對話框的字）：找文字位置用 RapidOCR、讀字用 manga-ocr 模型（處理器版 PyTorch 即可）
+# 畫面翻譯（讀遊戲對話框的字）：找文字位置用 RapidOCR、日文讀字用 PP-OCRv6（onnxruntime）、備援 manga-ocr（處理器版 PyTorch 即可）
 screen = ["torch", "transformers>=4.45", "rapidocr_onnxruntime", "pillow"]
 
 [project.scripts]

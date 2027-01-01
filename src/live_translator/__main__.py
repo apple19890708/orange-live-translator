@@ -4,6 +4,7 @@
   python -m live_translator --no-overlay    即時聽譯（只在終端機顯示）
   python -m live_translator --file a.mp3    用音檔模擬即時聽譯（測試用）
   python -m live_translator subs <網址>     翻譯 YouTube 字幕並輸出 SRT
+  python -m live_translator doc 檔案.txt     翻譯文件（txt、srt、csv），譯文另存新檔；不給檔案就開視窗
   python -m live_translator refine 錄音.pcm  直播後精聽（更準的雙語字幕＋和即時字幕的比對）
   python -m live_translator records         直播紀錄（以前的場次、點句子播放錄音、匯出）
   python -m live_translator flags           列出直播時右鍵標記「這句怪怪的」的句子和錄音位置
@@ -45,6 +46,10 @@ def main(argv: list[str] | None = None) -> None:
     p_subs.add_argument("--no-cache", action="store_true")
     p_subs.add_argument("--mono", action="store_true", help="只輸出中文，不附原文")
 
+    p_doc = sub.add_parser("doc", help="翻譯文件（txt、srt、csv）成台灣繁體中文，譯文另存新檔")
+    p_doc.add_argument("files", nargs="*", help="要翻的檔案；不給就開啟視窗")
+    p_doc.add_argument("--bilingual", action="store_true", help="中日對照（原文和譯文都留）")
+
     p_ref = sub.add_parser("refine", help="直播後精聽：用錄音離線重新辨識，產出更準的雙語字幕與比對報告")
     p_ref.add_argument("audio", help="錄音（logs/live-*.pcm）或任何音檔")
     p_ref.add_argument("--no-translate", action="store_true", help="只辨識不翻譯")
@@ -65,6 +70,15 @@ def main(argv: list[str] | None = None) -> None:
         from .tools import cmd_subs
 
         cmd_subs(args)
+    elif args.cmd == "doc":
+        if args.files:
+            from .tools import cmd_doc
+
+            cmd_doc(args)
+        else:
+            from .overlay.docs import run_documents
+
+            run_documents(args.config)
     elif args.cmd == "refine":
         from .refine import run_refine
 

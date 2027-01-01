@@ -12,6 +12,7 @@ import re
 from typing import Sequence
 
 from .base import glossary_for, relevant_glossary
+from .english import EnglishTerms
 from .names import keep_names, protect, restore
 from .ollama import OllamaTranslator
 from .postprocess import _THINK_RE, postprocess, to_traditional
@@ -52,14 +53,27 @@ def strayed(source: str, target: str, context: Sequence[tuple[str, str]]) -> boo
 
 
 class HyMTTranslator(OllamaTranslator):
+    _english: EnglishTerms | None = None
+
     def default_options(self) -> dict:
         # 官方建議 top_k 20、top_p 0.6、repetition_penalty 1.05；溫度調低讓同一句譯法穩定
         return {"temperature": float(self.cfg.get("temperature", 0.1)), "top_p": 0.6, "top_k": 20,
                 "repeat_penalty": 1.05, "num_ctx": 4096}
 
+    def _english_terms(self) -> EnglishTerms:
+        """自動詞彙表的 english_terms（E265）；第一次翻英文才讀。translate.english_terms: false 可關掉。"""
+        if self._english is None:
+            from ..config import _auto_section
+
+            on = self.cfg.get("english_terms", True)
+            self._english = EnglishTerms(_auto_section(self.cfg.get("auto_glossary"), "english_terms") if on else {})
+        return self._english
+
     def _prompt(self, text: str, context: Sequence[tuple[str, str]], lang: str = "ja") -> str:
         parts = []
         g = relevant_glossary(self.glossary, [text])
+        if lang == "en":
+            g.update(self._english_terms().find(text))
         if lang == "ja" and self.cfg.get("hymt_ja_names"):
             # 人名佔位也列進參考翻譯，提醒模型原樣保留（和 Sakura 相同做法）
             g.update({ph: ph for _k, ph, _v in keep_names(self.glossary) if ph in text})

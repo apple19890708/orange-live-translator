@@ -62,6 +62,7 @@ class _Bridge(QObject):
     screen = Signal(bool)
     notice = Signal(str)
     speakers = Signal(bool)
+    cover = Signal(str, int, object)
 
 
 def _make_icon(size: int = 64) -> QIcon:
@@ -469,16 +470,21 @@ class OverlayWindow(QWidget):
         self.bridge.update.connect(self._on_update)
         self.bridge.screen.connect(self._sync_screen)
         self.bridge.speakers.connect(self._sync_speakers)
+        self.bridge.cover.connect(self._on_cover)
         self.update_url = ""
         # 畫面翻譯（讀遊戲對話框的字）：app.py 設定 on_screen(區域或 None)；區域存在 QSettings
-        self.on_screen: Callable[[tuple | None], None] | None = None
+        # 傳給它的是遊戲視窗（screen.target.WindowSource），認不出視窗時才是螢幕上的一塊區域
+        self.on_screen: Callable[[object], None] | None = None
         self.screen_on = False
+        self.cover = None                      # 蓋在遊戲台詞上的中文（cover.Covers）
+        self.covering = False                  # 已經蓋上去過：不用再另外顯示字幕視窗
         # 遊戲的語言（日文／英文）：app.py 設定 on_screen_lang(lang)；選擇存在 QSettings
         self.on_screen_lang: Callable[[str], None] | None = None
         # 「這句怪怪的」：app.py 設定 on_flag(字幕)，記下來給調校用；回傳 False＝沒辦法記（沒存字幕紀錄）
         self.on_flag: Callable[[SubtitleEvent], bool] | None = None
         self.flagged: set[int] = set()
         self._selector = None
+        self._target = None                    # 目前在讀的遊戲視窗（或螢幕上的一塊）
         self._flash = None
         self.minimized = False                 # 工具列「—」縮小成小圓鈕（不記住，下次開啟照常顯示）
         self.bubble: MiniBubble | None = None
@@ -531,6 +537,9 @@ class OverlayWindow(QWidget):
             return False
         h = self.history_win
         if h is not None and h.isVisible() and h.hide_overlay:   # 開著字幕紀錄：先藏起來，關掉再出現
+            return False
+        # 中文已經直接蓋在遊戲上：字幕視窗收起來，有狀態訊息（載入中、等遊戲開啟）才出現
+        if self.covering and self.visibility == "auto" and not self.status_label.text():
             return False
         return should_show(self.visibility, self.listening, self.idle)
 
@@ -589,6 +598,8 @@ class OverlayWindow(QWidget):
         self.status_label.setText(text)
         self.status_label.setVisible(bool(text))
         self._render()
+        if self.covering:
+            self._update_visible()
 
     def _on_event(self, ev: SubtitleEvent) -> None:
         if ev.state == "speaker":   # 只補標是誰說的：不算新字幕，不重設自動隱藏
@@ -621,6 +632,8 @@ class OverlayWindow(QWidget):
         while len(self.items) > self.max_lines + 1:
             self.items.popitem(last=False)
         self._update_history(ev)
+        if self.cover is not None and ev.state == "translated" and self.cover.translated(ev.id, ev.target):
+            self.covering = True
         self._render()
         if ev.state in ("partial", "final", "translated"):
             self.idle = False
@@ -849,14 +862,6 @@ class OverlayWindow(QWidget):
             set_capture_hidden(int(self.winId()), True)
 
     # ---- 畫面翻譯 ----
-    def screen_region(self) -> tuple[int, int, int, int] | None:
-        v = str(self.settings.value("screen_region", "") or "")
-        try:
-            r = tuple(int(x) for x in v.split(","))
-        except ValueError:
-            return None
-        return r if len(r) == 4 and r[2] > 0 and r[3] > 0 else None
-
     def screen_lang(self) -> str | None:
         """系統匣選的遊戲語言 ja／en；沒選過回傳 None（用 config 的 screen.language）。"""
         v = str(self.settings.value("screen_lang", "") or "")
@@ -878,13 +883,96 @@ class OverlayWindow(QWidget):
     def _toggle_screen(self, on: bool) -> None:
         if on == self.screen_on:
             return
-        if on and self.screen_region() is None:
-            self.act_screen.setChecked(False)   # 先框選，框好再開
-            self._choose_region()
+        if on and self.screen_target() is None:
+            self._uncheck_screen()
+            self.tray.showMessage("Orange Live Translate", "沒找到遊戲視窗：請先開遊戲，再到系統匣「畫面翻譯」→「選擇遊戲視窗」",
+                                  QSystemTrayIcon.Information, 5000)
             return
         self._set_screen(on)
 
-    def _set_screen(self, on: bool) -> None:
+    def _uncheck_screen(self) -> None:
+        self.act_screen.blockSignals(True)
+        self.act_screen.setChecked(False)
+        self.act_screen.blockSignals(False)
+
+    # ---- 認遊戲程式 ----
+    def screen_target(self, resume: bool = False):
+        """要讀的遊戲視窗。上次那個遊戲還開著就用它，否則用最上面、不是瀏覽器或聊天軟體的視窗。
+        resume＝開程式時接著讀：遊戲還沒開也先等著。都找不到回傳 None。"""
+        from ..screen.target import WindowSource, list_windows, pick_game
+
+        key = str(self.settings.value("screen_game", "") or "")
+        if resume and not key:     # 還沒選過遊戲：開程式時不要自己抓一個視窗來讀
+            return None
+        game = pick_game(list_windows(), key)
+        if game is None or (resume and key and game.key != key):
+            return WindowSource(None, key, self._screen_crop(key)) if resume and key else None
+        self.settings.setValue("screen_game", game.key)
+        return WindowSource(game, crop=self._screen_crop(game.key))
+
+    def _screen_crop(self, key: str) -> tuple | None:
+        """這個遊戲只讀視窗裡的哪一塊（比例）；沒框過就是整個視窗。"""
+        name, _, v = str(self.settings.value("screen_crop", "") or "").rpartition("=")
+        try:
+            r = tuple(float(x) for x in v.split(","))
+        except ValueError:
+            return None
+        return r if name == key and len(r) == 4 and r[2] > 0 and r[3] > 0 else None
+
+    def _fill_game_menu(self) -> None:
+        from ..screen.target import NOT_GAMES, list_windows
+
+        self.game_menu.clear()
+        now = str(self.settings.value("screen_game", "") or "")
+        wins = sorted(list_windows(), key=lambda g: g.exe in NOT_GAMES)   # 像遊戲的排前面
+        for g in wins[:20]:
+            a = self.game_menu.addAction(g.title[:40].replace("&", "&&"))
+            a.setCheckable(True)
+            a.setChecked(g.key == now)
+            a.triggered.connect(lambda _=False, g=g: self._choose_game(g))
+        if not wins:
+            self.game_menu.addAction("沒有開著的視窗").setEnabled(False)
+
+    def _choose_game(self, game) -> None:
+        self.settings.setValue("screen_game", game.key)
+        self._set_screen(True)
+
+    def _toggle_cover(self, on: bool) -> None:
+        self.settings.setValue("screen_cover", on)
+        self._start_cover(self._target if self.screen_on else None)
+
+    def _start_cover(self, target) -> None:
+        """開始或停止把中文蓋在遊戲上。"""
+        self.covering = False
+        if target is None or not hasattr(target, "grab") or not self.act_cover.isChecked():
+            if self.cover is not None:
+                self.cover.stop()
+        else:
+            if self.cover is None:
+                from .cover import Covers
+
+                self.cover = Covers()
+            self.cover.start(target)
+        self._update_visible()
+
+    def cover_update(self, what: str, eid: int = 0, layout=None) -> None:
+        """執行緒安全：讀字的執行緒通知台詞的位置（pending）、換掉了（gone）、又出現了（again）。"""
+        self.bridge.cover.emit(what, eid, layout)
+
+    def _on_cover(self, what: str, eid: int, layout) -> None:
+        if self.cover is None or self.cover.source is None:
+            return
+        if what == "pending":
+            self.cover.pending(eid, layout)
+        elif what == "again":
+            self.cover.again(layout)
+        else:
+            self.cover.leave(layout)
+
+    def _set_screen(self, on: bool, target=None) -> None:
+        self._target = (target or self.screen_target()) if on else None
+        if on and self._target is None:
+            on = False
         self.screen_on = on
         self.act_screen.blockSignals(True)
         self.act_screen.setChecked(on)
@@ -895,10 +983,13 @@ class OverlayWindow(QWidget):
             self.tray.showMessage("Orange Live Translate",
                                   "這個版本的 Windows 無法讓截圖略過字幕視窗，請把字幕視窗移到框選區域外面",
                                   QSystemTrayIcon.Warning, 5000)
+        self._start_cover(self._target)
         if on:
             self._flash_region()
+            if getattr(self._target, "title", ""):
+                self.notice(f"正在讀：{self._target.title}\n不是這個的話，到系統匣「畫面翻譯」→「選擇遊戲視窗」改")
         if self.on_screen:
-            self.on_screen(self.screen_region() if on else None)
+            self.on_screen(self._target)
 
     def _choose_region(self) -> None:
         from .region import RegionSelector
@@ -910,20 +1001,36 @@ class OverlayWindow(QWidget):
             self._selector = None
             if rect is None:
                 return
-            self.settings.setValue("screen_region", ",".join(str(int(x)) for x in rect))
-            if self.screen_on and self.on_screen:
-                self.on_screen(rect)   # 已經在讀：換區域
-                self._flash_region()
-            else:
-                self._set_screen(True)
+            from ..screen.target import client_rect, list_windows
+
+            # 框到哪個遊戲視窗：記成「視窗裡的哪一塊」，視窗移動、改大小都還對得上
+            cx, cy = rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+            for g in list_windows():
+                c = client_rect(g.hwnd)
+                if c and c[0] <= cx < c[0] + c[2] and c[1] <= cy < c[1] + c[3]:
+                    x0, y0 = max(rect[0], c[0]), max(rect[1], c[1])
+                    x1, y1 = min(rect[0] + rect[2], c[0] + c[2]), min(rect[1] + rect[3], c[1] + c[3])
+                    crop = ((x0 - c[0]) / c[2], (y0 - c[1]) / c[3], (x1 - x0) / c[2], (y1 - y0) / c[3])
+                    self.settings.setValue("screen_game", g.key)
+                    self.settings.setValue("screen_crop", g.key + "=" + ",".join(f"{v:.4f}" for v in crop))
+                    self._set_screen(True)
+                    return
+            self._set_screen(True, tuple(int(x) for x in rect))   # 認不出視窗：照舊讀螢幕上這一塊
 
         self._selector = RegionSelector(done)
         self._selector.open()
 
+    def _whole_window(self) -> None:
+        """不要只讀框選的那一塊，改回讀整個遊戲視窗。"""
+        self.settings.setValue("screen_crop", "")
+        if self.screen_on:
+            self._set_screen(True)
+
     def _flash_region(self) -> None:
         from .region import RegionFlash
 
-        r = self.screen_region()
+        t = self._target
+        r = t.rect() if hasattr(t, "rect") else t
         if r:
             self._flash = RegionFlash(r)
             self._flash.show()
@@ -939,6 +1046,9 @@ class OverlayWindow(QWidget):
             self.act_screen.setChecked(on)
             self.act_screen.blockSignals(False)
             set_capture_hidden(int(self.winId()), on or self.capture_hidden)
+            if not on:
+                self._target = None
+                self._start_cover(None)
 
     def _toggle_capture_hidden(self, on: bool) -> None:
         self.capture_hidden = on
@@ -987,6 +1097,15 @@ class OverlayWindow(QWidget):
         self.records_win.show()
         self.records_win.raise_()
         self.records_win.activateWindow()
+
+    def open_documents(self):
+        if getattr(self, "documents_win", None) is None:
+            if self.on_documents is None:
+                return
+            self.documents_win = self.on_documents()
+        self.documents_win.show()
+        self.documents_win.raise_()
+        self.documents_win.activateWindow()
 
     def _render(self) -> None:
         if self.scroll > 0:
@@ -1182,6 +1301,9 @@ class OverlayWindow(QWidget):
         self.on_onboarding: Callable[[], None] | None = None   # app.py 設定：開啟使用引導
         act_guide = QAction("使用引導…", self)
         act_guide.triggered.connect(lambda: self.on_onboarding and self.on_onboarding())
+        self.on_documents: Callable[[], object] | None = None   # app.py 設定：建立「翻譯文件」視窗
+        self.act_documents = QAction("翻譯文件…（txt、srt、csv 整份翻成中文）", self)
+        self.act_documents.triggered.connect(self.open_documents)
         act_flag = QAction("剛剛那句怪怪的（標記，之後拿來改進）", self)
         act_flag.triggered.connect(self._flag_latest)
         act_clear = QAction("清除字幕", self)
@@ -1238,11 +1360,20 @@ class OverlayWindow(QWidget):
         scr_menu = self.menu.addMenu("畫面翻譯（遊戲字幕）")
         self.act_screen = QAction("讀畫面上的字來翻譯", self, checkable=True)
         self.act_screen.toggled.connect(self._toggle_screen)
-        act_region = QAction("重新框選區域…", self)
+        self.game_menu = QMenu("選擇遊戲視窗", scr_menu)
+        self.game_menu.aboutToShow.connect(self._fill_game_menu)
+        self.act_cover = QAction("中文直接蓋在遊戲台詞上", self, checkable=True)
+        self.act_cover.setChecked(str(self.settings.value("screen_cover", "true")).lower() != "false")
+        self.act_cover.toggled.connect(self._toggle_cover)
+        act_whole = QAction("讀整個遊戲視窗（自動找台詞）", self)
+        act_whole.triggered.connect(self._whole_window)
+        act_region = QAction("自己框選要翻的地方…", self)
         act_region.triggered.connect(self._choose_region)
         act_show_region = QAction("顯示目前的區域", self)
         act_show_region.triggered.connect(self._flash_region)
-        for a in (self.act_screen, act_region, act_show_region):
+        scr_menu.addAction(self.act_screen)
+        scr_menu.addMenu(self.game_menu)
+        for a in (self.act_cover, act_whole, act_region, act_show_region):
             scr_menu.addAction(a)
         # 遊戲的語言：只跑那個語言的讀字和翻譯模型，另一個不載入（12-03 使用者：不要每次都全部跑）
         scr_menu.addSeparator()
@@ -1256,6 +1387,7 @@ class OverlayWindow(QWidget):
             scr_menu.addAction(a)
             self.screen_lang_actions[code] = a
         self.menu.addSeparator()
+        self.menu.addAction(self.act_documents)
         for a in (act_flag, act_history, act_records, self.act_pause, self.act_through, self.act_source, act_clear):
             self.menu.addAction(a)
         self.menu.addSeparator()

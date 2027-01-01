@@ -184,6 +184,9 @@ def main() -> None:
     ap.add_argument("--keep-video", action="store_true")
     ap.add_argument("--train", action="store_true",
                     help="存到 tuning/train_data/zh/（翻譯範例與將來的訓練資料），不放進評分組")
+    ap.add_argument("--local", action="store_true",
+                    help="影音已經在 cache/nightly/：完全不連 YouTube，網址只用來取影片編號；標題用 --title 給")
+    ap.add_argument("--title", default="")
     args = ap.parse_args()
     out = ROOT / "tuning" / "train_data" / "zh" if args.train else OUT
     if args.reclean:
@@ -198,7 +201,12 @@ def main() -> None:
             print(f"{f.name}: {len(old)} → {len(new)} 句")
         return
 
-    video, audio_file, info = download(args.url, 360)   # 手冊同意的是 360p
+    if args.local:
+        v = re.split(r"v=|/", args.url)[-1].split("&")[0]
+        video, audio_file = CACHE / f"{v}.video.mp4", CACHE / f"{v}.audio.m4a"
+        info = {"id": v, "title": args.title, "webpage_url": args.url}
+    else:
+        video, audio_file, info = download(args.url, 360)   # 手冊同意的是 360p
     vid = info["id"]
     print(f"[zh-ocr] {vid}：{info.get('title', '')}", flush=True)
     from live_translator.audio.file_source import load_audio

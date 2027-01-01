@@ -1,0 +1,72 @@
+# 12-30（E265）：英文直播常用說法，用 --lang en 跑（英文翻譯模型）。答案用台灣說法，寫得寬一點
+sentences:
+  Thank you for the superchat!: SC|超級留言|留言|Super Chat|斗內|抖內
+  Thanks for the raid!: 突襲|揪團|帶|Raid|raid
+  Thank you for the gifted memberships!: 贈送|會員
+  Welcome to the stream, everyone!: 直播
+  Don't forget to like and subscribe.: 訂閱
+  Chat, what should I do?: 聊天室|各位|大家
+  Let me read chat real quick.: 聊天室|留言
+  I'm so cooked.: 完了|完蛋|死定|慘|玩完
+  Let him cook.: 發揮|表演|讓他|秀
+  That's so cringe.: 尷尬|丟臉|羞恥|彆扭
+  This boss is so busted.: 破|強|誇張|超模|離譜|變態
+  They nerfed my main.: 削弱|被削|砍
+  This gun got buffed.: 加強|增強|強化|buff
+  I got camped at spawn.: 蹲|堵|守
+  He's one shot!: 殘血|一槍|一擊|一發|快死
+  I'm low, I need heals.: 補|治療|回血|血
+  GG, well played.: GG|打得好|玩得好
+  I choked so hard.: 失誤|失常|搞砸|掉鏈|緊張|手軟|崩
+  That was clutch!: 關鍵|神|逆轉|救|及時|漂亮
+  Stop backseating me.: 指揮|指點|指手畫腳|下指導棋|教|指導|指示
+  No spoilers, please.: 劇透|爆雷|雷
+  I'm lagging so bad.: 卡|延遲|lag|Lag
+  My game crashed.: 當機|閃退|崩潰|當掉|當了
+  I need to go AFK for a sec.: 離開|暫離|AFK
+  I'll be right back.: 馬上回來|回來
+  Let's do one more run.: 一輪|一次|一場|一把|一局|一趟
+  I'm hard stuck gold.: 卡|黃金
+  I rage quit yesterday.: 氣|怒
+  That jump scare got me.: 嚇
+  I'm not gonna lie, that was scary.: 說實話|老實說|不騙|說真的|坦白
+  He's so sus.: 可疑|懷疑
+  Skill issue.: 技術|實力|菜|技巧
+  You're trolling.: 鬧|搞|惡搞|耍|開玩笑
+  That slaps.: 讚|好聽|棒|酷|帶勁|厲害|神|強
+  It's giving main character energy.: 主角
+  No cap.: 真的|不騙|沒騙|說真|不開玩笑|不假|沒唬
+  I'm down bad.: 慘|迷|陷|低落|淪陷|糟|暈
+  Touch grass.: 出門|戶外|外面|草|走走
+  I have a crush on him.: 喜歡|暗戀|迷戀|心動
+  She ghosted me.: 不理|消失|已讀|不見|人間蒸發|無視|斷聯|失聯|搞失蹤
+  I'm an introvert.: 內向
+  I pulled an all-nighter.: 熬夜|通宵|整晚|徹夜
+  I'm hangry.: 餓
+  Let's order takeout.: 外帶|外賣|外送
+  I want boba.: 珍奶|珍珠|波霸
+  My back hurts so bad.: 背|腰
+  I sprained my ankle.: 扭傷|扭到|腳踝
+  I caught a cold.: 感冒
+  I'm running late.: 遲到|晚|來不及
+  It's on the house.: 請客|招待|免費
+  It's not my cup of tea.: 菜|喜歡|興趣|口味|適合
+  Break a leg!: 順利|加油|好運|成功
+  It's raining cats and dogs.: 大雨|傾盆|滂沱
+  I'm all ears.: 洗耳恭聽|聽|說吧
+  That costs an arm and a leg.: 貴|天價
+  Spill the tea.: 八卦|說|爆料
+  I'm broke.: 沒錢|破產|窮
+  Pinky promise.: 打勾勾|約定|保證|勾|發誓|拉
+  Rock, paper, scissors!: 剪刀|石頭|猜拳
+  I hit the gacha jackpot.: 抽|大獎|歐
+  I spent all my savings on gacha.: 抽卡|轉蛋|扭蛋|課
+  I got the pity pull.: 保底
+  This is an endurance stream.: 耐久
+  I'm doing a karaoke stream tomorrow.: 歌|KTV|卡拉
+  We have a collab next week.: 聯動|合作|連動
+  My new outfit reveal is on Friday.: 新衣|服裝|造型|新裝
+  I'm graduating from hololive.: 畢業
+  My oshi is so cute.: 推
+  Welcome back, my little deadbeats.: 死|deadbeat|Dead|懶|沒用
+  Say it back!: 說|回

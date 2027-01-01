@@ -50,7 +50,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--group", choices=["tune", "test", "all"], default="all")
     ap.add_argument("--only", nargs="*", default=[])
-    ap.add_argument("--kinds", nargs="*", default=["mix", "vocal"], help="mix、vocal，或 sep_run.py 先做好的 uvr、mel")
+    ap.add_argument("--kinds", nargs="*", default=["mix", "vocal"], help="mix、vocal，sep_run.py 先做好的 uvr、mel，或 fill（混音先聽，空白處去伴奏重聽，和 refine.song_separate 同一段程式）")
+    ap.add_argument("--sep-model", default="models/separate/mel-roformer.int8.onnx", help="fill 用的去伴奏模型")
     ap.add_argument("--name", default="base", help="成績檔的名稱，換設定時用不同名稱")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()
@@ -64,10 +65,10 @@ def main() -> None:
 
     from live_translator.asr.streamer import WhisperEngine
     from live_translator.config import load_config
-    from live_translator.refine import _transcribe
+    from live_translator.refine import _fill_song_gaps, _transcribe
 
     cfg = load_config()
-    engine = WhisperEngine(dict(cfg.asr))
+    engine, sep = WhisperEngine(dict(cfg.asr)), None
     for s in json.loads((DIR / "idol.json").read_text(encoding="utf-8")):
         i = s["id"]
         if (a.only and i not in a.only) or a.group not in ("all", "test" if i[:3] in TEST else "tune"):
@@ -79,10 +80,19 @@ def main() -> None:
             if kind in ("uvr", "mel"):
                 x = np.load(HERE.parent / "cache" / "exp" / "sep" / f"{kind}_{i}.npy")
             else:
-                x = np.fromfile(DIR / f"{i}.{kind}.pcm", "<i2").astype(np.float32) / 32768
+                x = np.fromfile(DIR / f"{i}.{'mix' if kind == 'fill' else kind}.pcm", "<i2").astype(np.float32) / 32768
+            raw = x
             x = (x * min(8.0, 10 ** (-22 / 20) / max(1e-4, float(np.sqrt((x * x).mean()))))).astype(np.float32)
             t = time.time()
             got = _transcribe(x, engine, dict(cfg.get("refine") or {}), "ja", False, vad=False, min_logprob=-0.8)
+            used = 0.0
+            if kind == "fill":
+                from live_translator.separate import Separator
+
+                sep = sep or Separator(HERE.parent / a.sep_model)
+                got, used = _fill_song_gaps(raw, engine, dict(cfg.get("refine") or {}), "ja", got, 0.0, x.size / 16000,
+                                            sep, -22, 1e9)
+                print(f"   去伴奏 {used:.0f} 秒（{used / x.size * 1600000:.0f}%）")
             hyp = norm("".join(g.source for g in got))
             rows[f"{i}|{kind}"] = {"main": cer_ops(hyp, main_), "full": cer_ops(hyp, full), "sec": round(time.time() - t, 1),
                                    "lines": [[round(g.start, 1), round(g.end, 1), g.source] for g in got]}

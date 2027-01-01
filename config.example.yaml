@@ -96,6 +96,7 @@ translate:
   opencc: s2twp                # 簡轉繁＋台灣用語；空白則不轉
   glossary: glossary.yaml
   auto_glossary: data/auto_glossary.yaml   # 自動詞彙表（夜間任務量測過才加入）；和 glossary 合併，同一個詞以 glossary 為準；不想用就設成 false
+  english_terms: true          # 英文直播常用說法（superchat→SC、skill issue→太菜了…）翻譯時給模型參考；清單在自動詞彙表的 english_terms，只影響英文（E265）
 
 replay:                        # 依影片時間快取字幕（Chrome 分頁聽譯 YouTube 時）
   enabled: true                # 往回拉時間軸重看已翻過的段落：直接顯示當時的字幕，不重新辨識、翻譯（譯文一致）
@@ -122,6 +123,10 @@ refine:                        # 直播後精聽（run.bat refine 錄音.pcm）
   fill_skip_shouts: true       #   不補叫聲（わー、ウォーウォー、イテテテテ）：人工字幕通常不寫，補了只會多字
   song_whole: auto             # 歌回裡偵測到在唱歌的時段，整段重聽（不先判斷哪裡有人聲、先調大聲）；輕柔的歌聲原本會整首漏掉。auto＝分頁標題像歌回才用、on＝不看標題、off＝關閉（E244）
   song_dbfs: -22               #   唱歌時段重聽前調到多大聲（dBFS）
+  song_separate: false         #   伴奏太大聲、整段聽不出字的地方，先去掉伴奏再聽一次（E256）。很慢：只用處理器，約要那段聲音 1.2 倍的時間；要先有模型檔 models/separate/mel-roformer.int8.onnx（約 248MB，目前不會自動下載）；沒有就照原本的方式
+  song_separate_gap_s: 12      #   空了幾秒以上都沒有字才去伴奏重聽
+  song_separate_max_min: 30    #   一場最多去伴奏幾分鐘的聲音（避免跑太久）
+  song_separate_threads: 4     #   去伴奏用幾個處理器執行緒
   translate_lookahead_s: 3     # 翻譯時把下一句（間隔幾秒內）一起給模型參考，看到後面才懂的句子翻得較好；翻譯量約多一倍，精聽不趕時間所以可以（chrF 三組各 +0.4～0.5，E118）；0 = 關閉
 
 speakers:                      # 分辨說話者（多人直播、聯動）：字幕前面標 ①②③，每個人一種顏色（E246）
@@ -148,16 +153,17 @@ overlay:
   visibility: auto             # 字幕視窗什麼時候顯示：auto＝只在聽譯時（只看影片字幕翻譯時不擋畫面）、always＝一直、hidden＝隱藏；系統匣或擴充功能選單也能切換（會記住）
 
 screen:                        # 畫面翻譯（系統匣「畫面翻譯（遊戲字幕）」）：讀遊戲對話框上的日文或英文，不用聽聲音
-  language: ja                 # 遊戲的語言（系統匣「遊戲是日文／英文」可切換，選過就以系統匣為準）：ja＝日文／en＝英文／auto＝每一句兩種都試（較慢）。只會載入那個語言的讀字和翻譯模型：英文用 RapidOCR 讀（不用下載），日文才載入 manga-ocr
+  language: ja                 # 遊戲的語言（系統匣「遊戲是日文／英文」可切換，選過就以系統匣為準）：ja＝日文／en＝英文／auto＝每一句兩種都試（較慢）。只會載入那個語言的讀字和翻譯模型：英文用 RapidOCR 讀（不用下載），日文才載入 PP-OCRv6
   interval: 0.25               # 每幾秒截一次框選的區域
   settle: 0.35                 # 畫面停住多久才讀字（遊戲的字一個字一個字打出來，還在變就等）
   max_wait: 1.5                # 背景一直在動（動畫）停不下來時，最多等幾秒就讀一次
   typing_wait: 6.0             # 只有一小塊在變（字還在打）時最多等幾秒；太短長句會先翻半句再換成整句
+  scan_every: 1.5              # 讀遊戲視窗時，每幾秒看一次台詞是不是換了地方（畫面有變才看）
   min_conf: 0.6                # 讀字信心低於這個就不翻（多半是讀到圖案）
-  split_ratio: 4.0             # 一行字太長時，切成「寬度不超過高度幾倍」的幾段再讀（太長會被擠壞讀錯）
+  split_ratio: 4.0             # 一行字太長時，切成「寬度不超過高度幾倍」的幾段再讀（只有改用備援模型 manga-ocr 時才用得到）
   unload_asr: true             # 畫面翻譯時釋放語音辨識模型，省約 2.9GB 顯示記憶體（停止時重新載入，約 10 秒）
   ocr_threads: 4               # 讀字最多用幾個處理器執行緒（讀字在處理器上跑）。越少越不搶遊戲的處理器、但中文晚一點出現：4 個每次讀字約慢 0.5 秒；0＝不限制（最快，但讀字那一下會用滿處理器）
-  # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 kha-white/manga-ocr-base（約 450MB）
+  # 需要的套件：pip install -e .[screen]；第一次讀到日文時會從 Hugging Face 下載日文讀字模型 PaddlePaddle/PP-OCRv6_medium_rec_onnx（約 77MB）；下載失敗才改用 kha-white/manga-ocr-base（約 450MB）
 
 idle:                          # 沒在用就關閉語音辨識和翻譯模型，把顯示記憶體讓出來（只在 audio.source: tab 時）
   release: true                # 影片字幕翻完、又沒在聽譯時立刻全部關閉；載入新影片或開始聽譯時自動重新載入（約 5～10 秒，期間的聲音會補翻）。false＝一直留著
@@ -174,5 +180,6 @@ log:
   keep_audio: 3                # 只保留最近幾場的錄音
   keep_srt: 100                # 字幕紀錄（logs/*.srt）只保留最近幾場；0＝不清
   keep_flagged: 200            # 右鍵「這句怪怪的」標記過的段落：舊錄音刪掉前先剪到 logs/flagged/（每段約 1MB），最多留幾段
+  docs_cache_mb: 50            # 「翻譯文件」的進度（cache/docs，翻到一半關掉下次接著翻）上限，超過就刪最舊的；0＝不清
   subs_cache_mb: 200           # 影片字幕翻譯快取（cache/subs）上限，超過就刪最舊的；0＝不清
   trim_ollama_log_mb: 500      # Ollama 自己的紀錄檔（%LOCALAPPDATA%\Ollama\server.log）每翻一句寫好幾行、不會自動清；啟動時與之後每 10 分鐘檢查，超過這個大小（MB）就清空；0＝不清

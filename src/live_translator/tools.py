@@ -131,3 +131,18 @@ def cmd_subs(args) -> None:
     out = Path(args.output or f"{vid}.zh-TW.srt")
     out.write_text(to_srt(cues, bilingual=not args.mono), encoding="utf-8")
     print(f"\n[subs] 完成 {len(cues)} 句，{time.perf_counter() - t0:.1f}s → {out}")
+
+
+def cmd_doc(args) -> None:
+    from .documents import DocumentError, make_translator, translate_document
+
+    cfg = load_config(args.config)
+    for f in args.files:
+        try:
+            r = translate_document(f, lambda g: make_translator(cfg, g), bilingual=args.bilingual,
+                                   on_progress=lambda a, b: print(f"\r[doc] 翻譯中 {a}/{b}", end="", flush=True))
+        except (DocumentError, OSError) as e:
+            print(f"\n[doc] {f}：{e}")
+            continue
+        print(f"\n[doc] 完成 {r.total} 段，{r.seconds:.1f}s → {r.path}"
+              + (f"（{r.failed} 段翻不出來，保留原樣）" if r.failed else ""))

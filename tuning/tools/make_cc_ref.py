@@ -104,7 +104,7 @@ def write_refs(vid: str, out: Path, ja: Path, zh: Path | None) -> tuple[int, int
 def build(vid: str, out: Path, tmp: Path, name: str) -> str:
     tmp.mkdir(parents=True, exist_ok=True)
     url = f"https://www.youtube.com/watch?v={vid}"
-    r = subprocess.run([str(YTDLP), "-f", "bestaudio[ext=m4a]/bestaudio", "--write-subs", "--sub-langs", "ja.*,zh-Hant.*",
+    r = subprocess.run([str(YTDLP), "--js-runtimes", "node", "-f", "bestaudio[ext=m4a]/bestaudio", "--write-subs", "--sub-langs", "ja.*,zh-Hant.*",
                         "--sub-format", "json3", "--write-info-json", "-o", str(tmp / "%(id)s.%(ext)s"), "--", vid],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     subs = [p for p in tmp.glob(f"{vid}.*.json3")]

@@ -46,6 +46,12 @@ def too_long(target: str, source: str) -> bool:
     if letters < 0.6 * max(1, len(re.sub(r"\s", "", src))):
         # 日文為主：中文譯文通常比原文短；超過 2.5 倍（且至少 40 字）是編造或重複（12-05 E128，I26）
         return len(t) >= 40 and len(t) > 2.5 * len(re.sub(r"\s", "", src))
+    # 照原文保留的名字（Elizabeth Rose Bloodflame）不算進長度，不然自我介紹會被當成太長（E265）
+    left = [w.lower() for w in _LATIN_WORD.findall(src)]
+    for w in _LATIN_WORD.findall(target or ""):
+        if w.lower() in left:
+            left.remove(w.lower())
+            t = t.replace(w, "", 1)
     return len(t) >= 20 and len(t) > 1.0 * letters
 
 

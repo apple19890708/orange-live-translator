@@ -50,8 +50,12 @@ def startup_cleanup(cfg) -> None:
     if subs_mb > 0:
         n += len(prune(ROOT / "cache" / "subs", "*.json", max_mb=subs_mb))
         n += len(prune(ROOT / "cache" / "subs", "*.tmp", keep=0))
+    docs_mb = float(log.get("docs_cache_mb", 50) or 0)
+    if docs_mb > 0:
+        n += len(prune(ROOT / "cache" / "docs", "*.json", max_mb=docs_mb))
+        n += len(prune(ROOT / "cache" / "docs", "*.tmp", keep=0))
     if n:
-        print(f"[清理] 刪掉 {n} 個舊的字幕紀錄／影片字幕快取")
+        print(f"[清理] 刪掉 {n} 個舊的字幕紀錄／翻譯快取")
     if (cfg.get("translate", {}) or {}).get("provider", "ollama") == "ollama":
         from .translate.ollama import trim_ollama_log
 

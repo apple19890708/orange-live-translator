@@ -4375,3 +4375,558 @@ def test_whisper_token_cap():
     assert eng._token_cap(40, None, "ja") is None
     eng.cfg = {"max_tokens_per_s": 0}                       # 0＝關閉，和以前一樣
     assert eng.transcribe(a, True) == "見せてくれよ!" and got["max_new_tokens"] is None
+
+
+def test_screen_dialog_lines():
+    """畫面翻譯讀整個遊戲視窗：只留台詞，選單、按鈕（字小）和背景招牌（上半部）、標題圖案（字很大）不要。"""
+    from live_translator.screen.reader import dialog_lines
+
+    menu, sign, logo = (0, 1, 350, 22), (1050, 160, 1200, 200), (300, 380, 900, 520)
+    talk = [(317, 596, 1049, 635), (318, 629, 609, 675)]
+    button = (530, 705, 1260, 727)
+    assert dialog_lines([menu, sign, logo, *talk, button], 731) == talk
+    # 取名字的畫面（12-28 實測）：說明在中間、按鈕在右下角，只留說明那一段，才不會蓋住一大塊
+    note, ok, cancel = (370, 380, 990, 420), (1050, 660, 1230, 700), (820, 660, 1010, 700)
+    assert dialog_lines([note, cancel, ok], 731) == [note]
+    assert dialog_lines([menu], 731) == [menu]          # 只有上半部有字：還是讀
+    assert dialog_lines([], 731) == []
+    assert dialog_lines([(5, 5, 300, 45)], 60, prefer_low=False) == [(5, 5, 300, 45)]   # 只框對話框
+
+
+def test_screen_window_reader():
+    """讀遊戲視窗：沒變的行不重讀、一直不變的行當成按鈕、台詞換掉時通知收起中文、同一句回來時再蓋上去。"""
+    import numpy as np
+
+    from live_translator.screen.reader import ScreenReader
+
+    rng = np.random.default_rng(1)
+    NAME, TALK = (100, 300, 200, 330), (100, 340, 500, 370)
+    looks = {k: rng.integers(0, 255, (30, 400, 3), np.uint8) for k in ("a", "b", "c", "d")}
+    label = rng.integers(0, 255, (30, 100, 3), np.uint8)
+    words = {"a": "今日はいい天気だね", "b": "明日は雨が降るらしい", "c": "傘を持って行こうかな", "d": "そろそろ帰る時間だよ"}
+    state = {"k": "a"}
+
+    class Source:
+        cropped, img_none = False, False
+
+        def grab(self):
+            if self.img_none:
+                return None
+            img = np.zeros((400, 640, 3), np.uint8)
+            if state["k"]:
+                img[300:330, 100:200] = label
+                img[340:370, 100:500] = looks[state["k"]]
+            return img
+
+        def is_open(self):
+            return False
+
+    reads = []
+    full = lambda: Source().grab()   # noqa: E731
+
+    class FakeOcr:
+        def find_lines(self, img):
+            if not state["k"]:
+                return []
+            top = next((y for y in range(400 - img.shape[0] + 1) if (full()[y:y + img.shape[0]] == img).all()), 0)
+            return [(b[0], b[1] - top, b[2], b[3] - top) for b in (NAME, TALK)]
+
+        def read_lines(self, img, lines, ratio=4.0, talk=True):
+            reads.append(len(lines))
+            return [("セーブ", 0.99) if b[1] < 335 else (words[state["k"]], 0.98) for b in lines], "ja"
+
+    got, cover, notes = [], [], []
+    src = Source()
+    reader = ScreenReader((0, 0, 0, 0), lambda t, k, lang: got.append(t), {"settle": 0.3}, on_status=notes.append,
+                          ocr_factory=FakeOcr, source=src, on_cover=lambda what, layout: cover.append(what))
+    reader.load()
+    now = 0.0
+
+    def run(n=8):
+        nonlocal now
+        for _ in range(n):
+            reader.step(now)
+            now += 0.25
+
+    run()
+    assert got == ["セーブ今日はいい天気だね"] and reads == [2]
+    assert reader.layout.box == (100, 300, 500, 370) and reader.layout.size == (640, 400)
+    state["k"] = "b"
+    run()
+    assert got[-1] == "セーブ明日は雨が降るらしい" and reads == [2, 1] and cover == ["gone"]   # 只重讀變的那一行
+    state["k"] = "c"
+    run()
+    state["k"] = "d"
+    run()
+    assert got[-1] == "そろそろ帰る時間だよ"        # 「セーブ」連續幾句都沒變：是按鈕，不翻
+    n = len(got)
+    state["k"] = None
+    run()
+    assert cover[-1] == "gone"
+    state["k"] = "d"
+    run()
+    assert cover[-1] == "again" and len(got) == n   # 同一句回來：不重翻，把中文再蓋上去
+    src.img_none = True
+    run(2)
+    assert cover[-1] == "gone" and notes[-1] == "等遊戲開啟…" and reader.waiting
+
+
+def test_screen_pick_game():
+    """自動認遊戲：上次讀的優先；否則最上面、不是瀏覽器或聊天軟體的視窗。"""
+    from live_translator.screen.target import GameWindow, WindowSource, pick_game
+
+    chrome = GameWindow(1, "YouTube", "Chrome_WidgetWin_1", "chrome.exe")
+    a, b = GameWindow(2, "A", "TVPMainWindow", "a.exe"), GameWindow(3, "B", "UnityWndClass", "b.exe")
+    assert pick_game([chrome, a, b]) == a
+    assert pick_game([chrome, a, b], b.key) == b
+    assert pick_game([chrome, a], "closed.exe|X") == a
+    assert pick_game([chrome]) is None
+    s = WindowSource(a, crop=(0.25, 0.75, 0.5, 0.2))
+    assert s.cropped and s.key == "a.exe|TVPMainWindow" and s._part(1280, 720) == (320, 540, 640, 144)
+
+
+def test_screen_cover_layout():
+    """蓋在台詞上的中文：範圍不超出遊戲畫面、日文很短時加寬、底色亮用深色字、只收目前這一句的譯文。"""
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.overlay.cover import CoverWindow, cover_box, fit_font, text_color
+    from live_translator.screen.reader import Layout
+
+    app = QApplication.instance() or QApplication([])
+    x, y, w, h = cover_box((10, 690, 60, 718), 28, (1280, 720))
+    assert x >= 0 and y >= 0 and y + h <= 720 and w >= 14 * 28
+    assert text_color((250, 180, 200)).name() == "#1b1b1f" and text_color((20, 20, 40)).name() == "#ffffff"
+    big, _ = fit_font("短句", 400, 60, 30)
+    small, need = fit_font("這是一句非常長的中文台詞，" * 6, 400, 60, 30)
+    assert small.pixelSize() < big.pixelSize() and need >= 60
+    c = CoverWindow()
+    c.pending(5, Layout((0, 0, 10, 10), 10, (0, 0, 0), (100, 100)))
+    assert not c.translated(4, "上一句") and c.translated(5, "這一句")
+    c.leave()
+    assert c.gone and not c.isVisible()
+    assert app is not None
+
+
+def test_screen_ocr_retry_vivid():
+    """讀字沒把握的行，用「鮮豔程度」再讀一次，留比較有把握的；有把握的行不重讀。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import ScreenOcr, vivid
+
+    img = np.zeros((40, 100, 3), np.uint8)
+    img[:20] = (250, 140, 180)
+    assert vivid(img)[0, 0].tolist() == [110, 110, 110] and vivid(img)[30, 0].tolist() == [0, 0, 0]
+    o = object.__new__(ScreenOcr)
+    o.lang, o.ja_error = "ja", None
+    o.load_ja = lambda: None
+    calls = []
+
+    def fake(im, lines, ratio):
+        calls.append(len(lines))
+        if len(calls) == 1:
+            return [("おはよう", 0.99, 0.99), ("ツインテーノ", 0.7, 0.8), ("まちがい", 0.8, 0.9)]
+        return [("ツインテール", 0.97, 0.98), ("もっとちがう", 0.5, 0.6)]
+
+    o._read_ja = fake
+    reads, lang = o.read_lines(img, [(0, 0, 50, 10)] * 3)
+    assert calls == [3, 2] and lang == "ja"
+    assert reads == [("おはよう", 0.99), ("ツインテール", 0.97), ("まちがい", 0.8)]
+
+
+def test_screen_grab_after_window_api():
+    """認遊戲視窗用過系統函式之後，擷取螢幕一塊的舊方式還要能用（12-28 曾經互相影響而出錯）。"""
+    import ctypes
+    import sys
+
+    from live_translator.screen.target import _api, list_windows
+
+    if sys.platform != "win32":
+        return
+
+    list_windows()
+    _api()
+    assert ctypes.windll.gdi32.CreateCompatibleDC.restype is not ctypes.c_void_p
+    assert ctypes.windll.user32.GetDC.restype is not ctypes.c_void_p
+
+
+def test_screen_text_color():
+    """學會遊戲台詞的顏色：背景一直換，每一句都有的顏色才是字；只有一句時還不能判斷。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import TextColor, keep_color
+
+    rng = np.random.default_rng(3)
+    pink, tc = (247, 140, 179), TextColor()
+    for i in range(4):
+        img = rng.integers(0, 255, (40, 300, 3), np.uint8)
+        img[10:20, 20:200] = pink
+        tc.learn(img, [(0, 0, 300, 40)])
+        if i == 0:
+            assert tc.candidates() == []
+    cols = tc.candidates()
+    assert cols and np.linalg.norm(np.array(cols[0]) - np.array(pink)) < 30
+    out = keep_color(img, pink)
+    assert out[15, 100, 0] == 0 and out.shape == img.shape   # 字變黑，其他變淡
+    assert out[:10].mean() > 150
+
+
+def test_screen_selected_blocks():
+    """使用者自己框選的範圍：每一段都翻、各自蓋；其中一段換掉時只收那一段；沒變的不重翻。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import post
+    from live_translator.screen.reader import ScreenReader
+
+    assert post("9人の呪われレメイド達") == "9人の呪われしメイド達" and post("それレベル上がった") == "それレベル上がった"
+
+    rng = np.random.default_rng(5)
+    spots = [(100, 40, 400, 80), (100, 240, 420, 280), (100, 440, 380, 480)]
+    looks = {k: rng.integers(0, 255, (40, 320, 3), np.uint8) for k in "abcd"}
+    words = {"a": "呪われしメイド達", "b": "主君を持たぬメイド達", "c": "ただ怠惰に過ごすしかなかった", "d": "そこへ彼が現れた"}
+    page = {"v": "abc"}
+
+    class Source:
+        cropped, title = True, ""
+
+        def grab(self):
+            img = np.zeros((560, 640, 3), np.uint8)
+            for k, (x0, y0, x1, y1) in zip(page["v"], spots):
+                img[y0:y1, x0:x1] = looks[k][:, :x1 - x0]
+            return img
+
+        def is_open(self):
+            return True
+
+    class FakeOcr:
+        def find_lines(self, img):
+            return spots[:len(page["v"])]
+
+        def read_lines(self, img, lines, ratio=4.0, talk=True):
+            return [(words[page["v"][spots.index(b)]], 0.98) for b in lines], "ja"
+
+    got, cover = [], []
+    r = ScreenReader((0, 0, 0, 0), lambda t, k, lang: got.append((t, r.layout)), {"settle": 0.3}, ocr_factory=FakeOcr,
+                     source=Source(), on_cover=lambda what, layout: cover.append((what, layout)))
+    r.load()
+    for i in range(8):
+        r.step(i * 0.25)
+    assert [t for t, _l in got] == [words[k] for k in "abc"]
+    assert all(la.many for _t, la in got) and [la.box for _t, la in got] == spots
+    page["v"] = "adc"
+    for i in range(8, 16):
+        r.step(i * 0.25)
+    assert [t for t, _l in got[3:]] == [words["d"]]
+    assert len(cover) == 1 and cover[0][0] == "gone" and cover[0][1] is got[1][1]
+
+
+def test_screen_covers_many():
+    """框選時每一段各一個中文；平常的台詞永遠只有一個。"""
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator.overlay.cover import Covers
+    from live_translator.screen.reader import Layout
+
+    app = QApplication.instance() or QApplication([])
+
+    class Source:
+        hwnd, fallback = 0, False
+
+        def rect(self):
+            return None
+
+    c = Covers()
+    c.start(Source())
+    a, b = (Layout((0, y, 90, y + 10), 10, (0, 0, 0), (100, 100), many=True) for y in (0, 50))
+    c.pending(1, a)
+    c.pending(2, b)
+    assert len(c.items) == 2 and c.translated(1, "第一段") and c.translated(2, "第二段") and not c.translated(9, "別句")
+    assert [i.text for i in c.items] == ["第一段", "第二段"]
+    c.leave(a)
+    assert [i.text for i in c.items] == ["第二段"]
+    one = Layout((0, 0, 90, 10), 10, (0, 0, 0), (100, 100))
+    c.pending(3, one)
+    c.pending(4, one)
+    assert c.items == [] and c.translated(4, "台詞") and not c.translated(3, "上一句")
+    c.leave()                      # 打開對話紀錄：台詞的中文先收起來
+    c.pending(5, a)
+    assert c.translated(5, "第一段") and c.main.gone and len(c.items) == 1
+    c.leave()                      # 關掉紀錄：蓋回原本那一句，不是紀錄裡的字
+    c.again(one)
+    assert c.items == [] and c.main.text == "台詞" and not c.main.gone
+    c.stop()
+    assert c.items == [] and c.main is None and app is not None
+
+
+def test_screen_page_auto():
+    """不用框選：打開對話紀錄時每一段都翻（標題、小按鈕、「戻る」不翻），關掉後蓋回原本那一句。"""
+    import numpy as np
+
+    from live_translator.screen.reader import ScreenReader
+
+    rng = np.random.default_rng(9)
+    TALK = (100, 600, 700, 640)
+    LOG = {(30, 10, 280, 93): "バックログ", (35, 139, 80, 163): "ジャンプ", (380, 154, 740, 194): "呪われしメイド達",
+           (365, 364, 993, 402): "主君を持たぬメイド達", (370, 563, 1126, 601): "ただ怠惰に過ごすしかなかった",
+           (1181, 667, 1244, 706): "戻る"}
+    views = {"talk": {TALK: "今日はいい天気だね"}, "log": LOG}
+    pics = {k: np.zeros((725, 1288, 3), np.uint8) for k in views}
+    for k, v in views.items():
+        for x0, y0, x1, y1 in v:
+            pics[k][y0:y1, x0:x1] = rng.integers(0, 255, (y1 - y0, x1 - x0, 3), np.uint8)
+    state = {"k": "talk"}
+
+    class Source:
+        cropped, title = False, ""
+
+        def grab(self):
+            return pics[state["k"]].copy()
+
+        def is_open(self):
+            return True
+
+    class FakeOcr:
+        def find_lines(self, img):
+            full, n = pics[state["k"]], img.shape[0]
+            top = next(y for y in range(725 - n + 1) if (full[y:y + n] == img).all())
+            return [(b[0], b[1] - top, b[2], b[3] - top) for b in views[state["k"]] if b[1] >= top and b[3] <= top + n]
+
+        def read_lines(self, img, lines, ratio=4.0, talk=True):
+            return [(views[state["k"]][b], 0.98) for b in lines], "ja"
+
+    got, cover = [], []
+    r = ScreenReader((0, 0, 0, 0), lambda t, k, lang: got.append((t, r.layout.many)), {"settle": 0.3},
+                     ocr_factory=FakeOcr, source=Source(), on_cover=lambda what, layout: cover.append(what))
+    r.load()
+    now = 0.0
+
+    def show(k):
+        nonlocal now
+        state["k"] = k
+        for _ in range(8):
+            r.step(now)
+            now += 0.25
+
+    show("talk")
+    assert got == [("今日はいい天気だね", False)]
+    show("log")
+    assert got[1:] == [("呪われしメイド達", True), ("主君を持たぬメイド達", True), ("ただ怠惰に過ごすしかなかった", True)]
+    assert cover and set(cover) == {"gone"}
+    show("talk")
+    assert len(got) == 4 and cover[-1] == "again"
+
+
+def test_screen_line_reader():
+    """整行讀字：連續重複的格子算一個字、空白格隔開的才是疊字；有整行模型時不切段；載入失敗改用備援。"""
+    import numpy as np
+
+    from live_translator.screen.ocr import ScreenOcr, ctc_text
+
+    chars = ["", "お", "前", "の"]
+    def grid(ids):
+        p = np.full((len(ids), 4), 0.02, np.float32)
+        p[np.arange(len(ids)), ids] = 0.94
+        return p
+    text, conf = ctc_text(grid([0, 1, 1, 0, 1, 2, 2, 0, 3]), chars)
+    assert text == "おお前の" and abs(conf - 0.94) < 1e-5
+    assert ctc_text(grid([0, 0]), chars) == ("", 0.0)
+
+    o = ScreenOcr.__new__(ScreenOcr)
+    seen = []
+
+    class Line:
+        def read(self, crop):
+            seen.append(crop.shape)
+            return "お前の母ちゃん", 0.97
+
+    o.line = Line()
+    img = np.zeros((60, 900, 3), np.uint8)
+    assert o._read_ja(img, [(0, 10, 900, 50)], 4.0) == [("お前の母ちゃん", 0.97, 0.97)] and seen == [(40, 900, 3)]
+
+
+class _DocTranslator:
+    """假的翻譯器：譯文＝「中」＋原文；記下送出去的每一批。"""
+    model = "fake"
+
+    def __init__(self, glossary=None, bad=()):
+        self.glossary, self.sent, self.bad = dict(glossary or {}), [], bad
+
+    def translate_batch(self, lines, context=(), lang="ja"):
+        self.sent.append(list(lines))
+        return ["文" * (len(x) // 2 + 1) for x in lines]
+
+    def translate(self, text, context=(), lang="ja"):
+        return "文"
+
+
+def test_document_txt(tmp_path, monkeypatch):
+    """翻譯文件：原始檔不動、排版保留、分隔線照抄、注音拿掉、對話補引號、讀得懂 Shift_JIS。"""
+    from live_translator import documents as D
+
+    monkeypatch.setattr(D, "CACHE_DIR", tmp_path / "cache")
+    src = tmp_path / "話.txt"
+    raw = "題名のはなし\n\n　二人の紳士《しんし》が歩いていた。\n-----\n「もう戻ろうと思う。」\n".encode("cp932")
+    src.write_bytes(raw)
+    tr = _DocTranslator()
+    r = D.translate_document(src, lambda g: tr)
+    assert tr.sent == [["題名のはなし", "二人の紳士が歩いていた。", "「もう戻ろうと思う。」"]]
+    lines = r.path.read_text(encoding="utf-8-sig").split("\n")
+    assert r.path.name == "話.zh-TW.txt" and src.read_bytes() == raw and (r.total, r.failed) == (3, 0)
+    assert lines[1] == "" and lines[2].startswith("　文") and lines[3] == "-----"
+    assert lines[4].startswith("「文") and lines[4].endswith("」")
+    # 再翻一次：用上次的結果、不蓋掉舊檔；中日對照留原文
+    tr2 = _DocTranslator()
+    r2 = D.translate_document(src, lambda g: tr2, bilingual=True)
+    assert tr2.sent == [] and "題名のはなし\n文" in r2.path.read_text(encoding="utf-8-sig")
+    assert D.translate_document(src, lambda g: tr2).path.name == "話.zh-TW (2).txt"
+    # 檔案旁邊的詞彙表會交給翻譯器，而且要整份重翻
+    (tmp_path / "話.詞彙.txt").write_text("# 人名\n紳士＝紳士先生\n", encoding="utf-8")
+    seen = []
+    D.translate_document(src, lambda g: seen.append(g) or _DocTranslator(g))
+    assert seen == [{"紳士": "紳士先生"}]
+
+
+def test_document_srt_resume(tmp_path, monkeypatch):
+    """srt：編號、時間照抄；中途停止後接著翻；翻壞的保留原文。"""
+    import pytest
+
+    from live_translator import documents as D
+
+    monkeypatch.setattr(D, "CACHE_DIR", tmp_path / "cache")
+    src = tmp_path / "a.srt"
+    src.write_text("".join(f"{i + 1}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\n{i}番目の\n字幕です\n\n" for i in range(20)),
+                   encoding="utf-8")
+    tr, n = _DocTranslator(), []
+    with pytest.raises(D.Cancelled):
+        D.translate_document(src, lambda g: tr, on_progress=lambda a, b: n.append((a, b)), cancelled=lambda: len(n) >= 2)
+    assert n[-1] == (8, 20) and tr.sent[0][0] == "0番目の字幕です"
+    assert not list(tmp_path.glob("*.zh-TW*"))
+    tr = _DocTranslator()
+    r = D.translate_document(src, lambda g: tr)
+    assert sum(len(b) for b in tr.sent) == 12
+    out = r.path.read_text(encoding="utf-8-sig")
+    assert out.startswith("1\n00:00:00,000 --> 00:00:00,900\n文") and out.count("-->") == 20 and "字幕" not in out
+    b = D.parse_txt("壊れた文章です。", "ja")[0]
+    b.units[0].cue.target = D.FAILED
+    assert D.render([b], ".txt", "ja") == "壊れた文章です。\n"
+
+
+def test_document_csv(tmp_path, monkeypatch):
+    """csv：只換掉要翻的格子，其他一個字都不動；一樣的格子只翻一次；對照是右邊多一欄。"""
+    from live_translator import documents as D
+
+    monkeypatch.setattr(D, "CACHE_DIR", tmp_path / "cache")
+    src = tmp_path / "表.csv"
+    raw = ('id,品名,説明,url\r\n001,"りんごの箱","甘い、""赤い""りんご\r\nおいしい<br>です",https://ja.example/りんご\r\n'
+           '002,"りんごの箱",,画像/りんご.png\r\n"003",1.50,OK,\r\n')
+    src.write_bytes(raw.encode("cp932"))
+    tr = _DocTranslator()
+    r = D.translate_document(src, lambda g: tr)
+    sent = [x for b in tr.sent for x in b]
+    assert sent == ["品名", "りんごの箱", "説明", '甘い、"赤い"りんご', "おいしい", "です"] and r.failed == 0
+    out = r.path.read_bytes().decode("utf-8-sig")
+    assert out == ('id,文文,文文,url\r\n001,"文文文","文文文文文文\r\n文文文<br>文文",https://ja.example/りんご\r\n'
+                   '002,"文文文",,画像/りんご.png\r\n"003",1.50,OK,\r\n')
+    two = D.translate_document(src, lambda g: tr, bilingual=True).path.read_bytes().decode("utf-8-sig")
+    assert two.startswith("id,品名,文文,説明,文文,url\r\n") and '002,"りんごの箱","文文文",,,画像' in two
+    # 沒有要翻的格子時，讀進來再寫出去要一模一樣（分號、Tab、缺引號、最後沒換行）
+    for t in ("a;b;c\n1;2,5;3\n", "a\tb\n1\t2", 'x,"y\n1,2"3\n\n4,5\n', "a,b,\n,,\n"):
+        assert D.Table(t).render() == t
+    assert D.Table("a;b;c\n1;2,5;3\n").delim == ";" and D.Table("a\tb\n1\t2").delim == "\t"
+    # 英文：句子才翻，欄位名稱和代碼不翻
+    t = D.Table("key,text,ok\nitem_01,Open the door.,TRUE\nitem_02,Apple,en-US\nwarn,Run!,\n")
+    assert t.guess_lang() == "en" and [c.source for c in t.parse("en")] == ["Open the door.", "Apple", "Run!"]
+    # 一堆英文代碼旁邊只有一欄日文，也要當日文
+    t = D.Table("long_identifier_name,asset path here,text\n" + "some_long_code,another long english text,はい\n" * 5)
+    assert t.guess_lang() == "ja" and [c.source for c in t.parse("ja")] == ["はい"]
+    # 譯文少了 {0}：保留原文、算翻失敗
+    c = D.Table("{0}個ある\n").parse("ja")[0]
+    c.units[0].cue.target = "有幾個"
+    assert c.failed and c.target() is None
+    c.units[0].cue.target = "有{0}個"
+    assert c.target() == "有{0}個"
+    c.units[0].cue.target = "{0}天后"
+    assert c.target() == "{0}天後"
+    # 對照：只有欄位名稱要翻的欄（價格）不多一欄；中日文一樣的欄位名稱加註
+    t = D.Table("分類,価格\nりんご,100\n")
+    for c, zh in zip(t.parse("ja"), ("分類", "蘋果", "價格")):
+        c.units[0].cue.target = zh
+    assert t.render(bilingual=True) == "分類,分類（中文）,価格\nりんご,蘋果,100\n"
+
+
+def test_document_csv_fill(tmp_path, monkeypatch):
+    """遊戲文本「編號,日文,中文」：譯文填進中文欄，其他欄不動，檔名不變，可以匯回遊戲。"""
+    from live_translator import documents as D
+
+    monkeypatch.setattr(D, "CACHE_DIR", tmp_path / "cache")
+    src = tmp_path / "0100_話.csv"
+    raw = ("\ufeff編號,日文,中文\r\n1,ユキ,ユキ\r\n2,「今日は、,「今天天气真好＃Ａ００」\r\n3,いい天気,\r\n4,＃Ａ００,\r\n5,」,\r\n"
+           "6,M07_行動選択,改过的\r\n7,設定を開く。,\"打开,设置\"\r\n8,……,……。\r\n")
+    src.write_bytes(raw.encode("utf-8"))
+    tr = _DocTranslator()
+    r = D.translate_document(src, lambda g: tr, bilingual=True)
+    assert [x for b in tr.sent for x in b] == ["今日は、いい天気", "設定を開く。"] and r.path == tmp_path / "zh-TW" / src.name
+    want = raw.replace("「今天天气真好＃Ａ００」", "「文文文文文＃Ａ００」").replace('"打开,设置"', '"文文文文"')
+    assert r.path.read_bytes().decode("utf-8") == want and src.read_bytes() == raw.encode("utf-8")
+    assert D.translate_document(src, lambda g: tr).path.parent.name == "zh-TW (2)"
+    # 只是還沒翻完的表格：空格各自填，不要接在一起
+    t = D.Table("編號,日文,中文\n1,はい,是\n2,いいえ,\n3,戻る,\n")
+    t.parse(t.guess_lang())
+    for c in t.blocks:
+        c.units[0].cue.target = "文"
+    assert t.render() == "編號,日文,中文\n1,はい,文\n2,いいえ,文\n3,戻る,文\n"
+    # 翻失敗：留著原本的中文
+    t.blocks[0].units[0].cue.target = D.FAILED
+    assert "1,はい,是\n" in t.render()
+    t.blocks[0].source, t.blocks[0].units[0].cue.target = "はい#D", "好"     # 換行代碼不見了也一樣
+    assert t.blocks[0].failed and "1,はい,是\n" in t.render()
+
+
+def test_document_split_and_errors(tmp_path):
+    import pytest
+
+    from live_translator import documents as D
+
+    long = "これは長い文章です。" * 30
+    parts = D.split_units(long, "ja")
+    assert "".join(parts) == long and all(len(p) <= D.UNIT_CHARS for p in parts) and len(parts) > 1
+    assert D.guess_lang("Hello there, how are you?") == "en" and D.guess_lang("東京に行く Tokyo") == "ja"
+    with pytest.raises(D.DocumentError):
+        D.guess_lang("今天天氣很好")
+    units = [D.Unit("あ" * 100) for _ in range(20)]
+    assert all(z - a <= 5 for a, z in D.batches(units)) and D.batches(units)[-1][1] == 20
+    p = tmp_path / "x.pdf"
+    p.write_bytes(b"%PDF")
+    with pytest.raises(D.DocumentError):
+        D.translate_document(p, lambda g: _DocTranslator())
+
+
+def test_document_window(tmp_path, monkeypatch):
+    """視窗：不支援的檔案說明原因、翻完通知、可以打開譯文。"""
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    from live_translator import documents as D
+    from live_translator.overlay.docs import DocumentWindow
+
+    monkeypatch.setattr(D, "CACHE_DIR", tmp_path / "cache")
+    app = QApplication.instance() or QApplication([])
+    a, b = tmp_path / "a.txt", tmp_path / "b.docx"
+    a.write_text("今日はいい天気です。\n", encoding="utf-8")
+    b.write_bytes(b"x")
+    busy = []
+    w = DocumentWindow(lambda g: _DocTranslator(g), on_busy=busy.append)
+    w.add([a, b])
+    t = time.time()
+    while busy != [True, False] and time.time() - t < 5:
+        app.processEvents()
+        time.sleep(0.01)
+    assert busy == [True, False] and w.last == tmp_path / "a.zh-TW.txt" and w.btn_open.isEnabled()
+    assert "b.docx" in w.info.text() and "✓" in w.info.text()
+    # 選檔視窗的篩選：全形括號 Qt 認不得，會一個檔案都不顯示
+    from PySide6.QtWidgets import QFileDialog
+
+    got = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a: got.append(a[3]) or ([], ""))
+    w.pick()
+    assert got[0].endswith("(*.txt *.srt *.csv)")

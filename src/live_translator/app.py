@@ -420,12 +420,13 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     stop_event = threading.Event()
     screen_state: dict = {"reader": None, "last": None, "next_id": 0, "t0": time.monotonic(),
                           "asr_unloaded": False, "paused": False}
+    doc_state = {"on": False}   # 「翻譯文件」正在翻：不要關閉翻譯模型
     idle_cfg = cfg.get("idle") or {}
     sleeper = ModelSleeper(
         translator, lambda: make_engine(cfg.asr.get("engine", "whisper")),
         recognizer=lambda: recognizer_holder.get("r") if state["live"] else None,
         listening=lambda: bool(state["capturing"]) and not stop_event.is_set(),
-        busy=lambda: ws.subs_active > 0 or screen_state["reader"] is not None or stop_event.is_set(),
+        busy=lambda: ws.subs_active > 0 or doc_state["on"] or screen_state["reader"] is not None or stop_event.is_set(),
         language=lambda: state["language"], notify=lambda s: notify_holder["fn"](s),
         lock=engine_lock, grace=float(idle_cfg.get("after_listen_sec", 60)),
     ) if tab_source and idle_cfg.get("release", True) else None
@@ -508,7 +509,15 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         ev = SubtitleEvent(screen_id(), "final", text, "", t, t + 0.5, lang)
         screen_state["last"] = ev
         print(f"[screen] {text}")
+        reader, win = screen_state["reader"], overlay_holder.get("win")
+        if win is not None and reader is not None and reader.layout is not None:
+            win.cover_update("pending", ev.id, reader.layout)   # 中文翻好就蓋在這個位置
         deliver(ev)
+
+    def on_screen_cover(what: str, layout) -> None:
+        win = overlay_holder.get("win")
+        if win is not None:
+            win.cover_update(what, 0, layout)
 
     def unload_asr() -> None:
         """畫面翻譯不需要語音辨識：釋放模型，省約 2.9GB 顯示記憶體（screen.unload_asr）。"""
@@ -541,7 +550,7 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
             threading.Thread(target=translator.keep_only, args=(lang,), daemon=True).start()
 
     def on_screen(rect) -> None:
-        """字幕視窗的系統匣呼叫：rect＝要讀的區域（實體像素）；None＝停止畫面翻譯。"""
+        """字幕視窗的系統匣呼叫：rect＝遊戲視窗（WindowSource）或螢幕上的一塊（實體像素）；None＝停止畫面翻譯。"""
         from .user_state import save_state
 
         reader = screen_state["reader"]
@@ -563,9 +572,14 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                 win.set_listening(bool(state["capturing"]) or not tab_source)
             print("[screen] 停止畫面翻譯")
             return
-        rect = tuple(int(x) for x in rect)
+        window = rect if hasattr(rect, "grab") else None
+        rect = (0, 0, 0, 0) if window is not None else tuple(int(x) for x in rect)
         if reader is not None:
-            reader.set_rect(rect)
+            if window is not None:
+                reader.set_source(window)
+                print(f"[screen] 改讀：{window.title or window.key}")
+            else:
+                reader.set_rect(rect)
             screen_state["last"] = None
             return
         from .screen.reader import ScreenReader, window_title_at
@@ -578,7 +592,8 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
                     win.set_screen_active(False)
 
         lang = screen_lang()
-        reader = ScreenReader(rect, on_screen_text, {**screen_cfg, "language": lang}, on_status=status)
+        reader = ScreenReader(rect, on_screen_text, {**screen_cfg, "language": lang}, on_status=status,
+                              source=window, on_cover=on_screen_cover)
         # 只留這個語言的翻譯模型（例：英文遊戲不留 Sakura 的 6GB）；開程式時 boot 也會看這個
         screen_state["lang"] = lang
         threading.Thread(target=translator.keep_only, args=(lang,), daemon=True).start()
@@ -588,8 +603,9 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
         set_paused(screen_state["paused"])
         reader.start()
         save_state(screen_mode=True)
-        game = window_title_at(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
-        print(f"[screen] 開始畫面翻譯：{rect}（{game or '未知視窗'}）")
+        game = (window.title or window.key) if window is not None else window_title_at(
+            rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+        print(f"[screen] 開始畫面翻譯：{'遊戲視窗' if window is not None else rect}（{game or '未知視窗'}）")
         append_meta(getattr(recognizer_holder.get("r"), "recorder", None), f"畫面翻譯：{game}")
         if screen_cfg.get("unload_asr", True):
             threading.Thread(target=unload_asr, daemon=True).start()
@@ -756,6 +772,30 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
 
     win.on_onboarding = open_onboarding
 
+    def open_documents():
+        """系統匣「翻譯文件…」：和即時字幕用同一個翻譯模型；聽譯、畫面翻譯時先等，不搶即時字幕。"""
+        from .documents import make_translator
+        from .overlay.docs import DocumentWindow
+
+        def make(glossary: dict):
+            tr = make_translator(cfg, glossary)
+            if state["save_gpu"] and tr.can_save_gpu():
+                tr.set_save_gpu(True)
+            return tr
+
+        def on_busy(on: bool) -> None:
+            doc_state["on"] = on
+            if not on and sleeper is not None:
+                sleeper.sleep(2.0)   # 翻完又沒在聽譯：和影片字幕一樣把模型移出顯示記憶體
+
+        def hold() -> bool:
+            reader = screen_state["reader"]   # 畫面翻譯開著、但遊戲沒開（等遊戲開啟）就不用等
+            return bool(tab_source and state["capturing"]) or (reader is not None and not reader.waiting)
+
+        return DocumentWindow(make, on_busy=on_busy, hold=hold)
+
+    win.on_documents = open_documents
+
     def on_flag(ev: SubtitleEvent) -> bool:
         """右鍵「這句怪怪的」：記到和字幕紀錄同名的 .flags.jsonl（調校時用錄音重現）。"""
         path = srt_holder.get("path")
@@ -777,8 +817,10 @@ def run_live(config_path: str | None = None, file: str | None = None, no_overlay
     win.on_screen = on_screen
     win.on_screen_lang = on_screen_lang
     win.show_screen_lang(screen_lang())
-    if not file and load_state().get("screen_mode") and win.screen_region():
-        win._set_screen(True)
+    if not file and load_state().get("screen_mode"):
+        target = win.screen_target(resume=True)
+        if target is not None:
+            win._set_screen(True, target)
     threading.Thread(target=boot, args=(win.set_status,), daemon=True).start()
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     # 讓 Ctrl+C 在 Qt 事件迴圈中也能生效

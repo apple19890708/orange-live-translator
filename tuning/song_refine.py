@@ -26,6 +26,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--spans", action="store_true")
     ap.add_argument("--clip", nargs="*", default=[], help="檔名:起:迄，只跑這幾段（長錄音整場精聽可能很久）")
+    ap.add_argument("--separate", action="store_true", help="改比：整段聽 vs 整段聽＋空白處去伴奏重聽（refine.song_separate，E256）")
     ap.add_argument("--show", action="store_true")
     a = ap.parse_args()
     from live_translator.refine import read_live_srt, song_spans, transcribe_file
@@ -62,10 +63,10 @@ def main() -> None:
             live = [type(x)(x.start - lo, x.end - lo, x.source) for x in read_live_srt(srt) if lo <= x.start and x.end <= hi]
         print(f"   即時字幕：{len(live) if live else '沒有'}")
         t = time.time()
-        cfg["refine"]["song_whole"] = "off"
+        cfg["refine"]["song_whole"], cfg["refine"]["song_separate"] = "on" if a.separate else "off", False
         old = transcribe_file(audio, cfg, engine, live=live)
         t1 = time.time()
-        cfg["refine"]["song_whole"] = "on"
+        cfg["refine"]["song_whole"], cfg["refine"]["song_separate"] = "on", a.separate
         new = transcribe_file(audio, cfg, engine, live=live)
         inside = lambda ln: any(p <= (ln.start + ln.end) / 2 <= q for p, q in spans)   # noqa: E731
         k = lambda v: [(round(ln.start, 2), ln.source) for ln in v if not inside(ln)]   # noqa: E731

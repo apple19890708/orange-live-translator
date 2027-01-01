@@ -209,13 +209,10 @@ def test_tuning_gate(tmp_path, monkeypatch):
     gate.before_download(st, app)
     with pytest.raises(SystemExit, match="不到 2 小時"):
         gate.before_download(st, app)
-    for _ in range(2):
+    for _ in range(5):   # 一天抓幾部不設上限，只要隔開（2027-01-01）
         now[0] += 2 * 3600 + 1
         gate.before_download(st, app)
-    now[0] += 2 * 3600 + 1
-    with pytest.raises(SystemExit, match="上限 3"):
-        gate.before_download(st, app)
-    now[0] += 24 * 3600   # 隔天歸零；被拒絕就等 4 小時
+    now[0] += 24 * 3600   # 被拒絕就等 4 小時
     gate.before_download(st, app)
     gate.refused(st)
     now[0] += 2 * 3600 + 1

@@ -116,11 +116,11 @@ class RegionSelector(QWidget):
         box = QRect(0, 40, self.width(), 80)
         p.fillRect(QRect(self.width() // 2 - 360, 30, 720, 90), QColor(20, 20, 24, 220))
         p.setPen(QColor("white"))
-        p.drawText(box, Qt.AlignHCenter | Qt.AlignTop, "拖曳框住遊戲的對話框（只框文字的範圍就好）")
+        p.drawText(box, Qt.AlignHCenter | Qt.AlignTop, "拖曳框住要翻譯的地方")
         p.setFont(QFont("Microsoft JhengHei UI", 11))
         p.setPen(QColor("#bbb"))
         p.drawText(box.adjusted(0, 40, 0, 0), Qt.AlignHCenter | Qt.AlignTop,
-                   "框小一點讀得比較快；不要框到角色名字以外的按鈕、圖示。按 Esc 取消")
+                   "框裡每一段字都會翻，不要框到按鈕比較快。要改回自動找台詞：選單「讀整個遊戲視窗」。按 Esc 取消")
 
     def mousePressEvent(self, e):
         if e.button() == Qt.RightButton:

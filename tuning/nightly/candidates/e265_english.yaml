@@ -1,0 +1,196 @@
+
+# E265（12-30）：英文直播常用說法，只在翻英文時放進提示詞（不分大小寫、整個單字才算；translate/english.py）
+english_terms:
+  superchat: SC
+  superchats: SC
+  super chat: SC
+  super chats: SC
+  chat: 聊天室
+  thanks for the raid: 謝謝帶觀眾過來
+  thank you for the raid: 謝謝帶觀眾過來
+  thanks for the raids: 謝謝帶觀眾過來
+  gifted membership: 贈送的會員
+  gifted memberships: 贈送的會員
+  gifted members: 贈送的會員
+  gifting memberships: 贈送會員
+  membership: 會員
+  memberships: 會員
+  yap stream: 雜談直播
+  yapping: 碎碎念
+  zatsudan: 雜談
+  karaoke stream: 歌回
+  singing stream: 歌回
+  endurance stream: 耐久直播
+  collab: 聯動
+  collabs: 聯動
+  debut: 出道
+  kouhai: 後輩
+  genmate: 同期
+  genmates: 同期
+  oshi: 推
+  gacha: 抽卡
+  gacha game: 抽卡遊戲
+  gacha games: 抽卡遊戲
+  pity pull: 保底
+  hit pity: 吃到保底
+  lore: 背景設定
+  I'm so cooked: 我死定了
+  I'm cooked: 我死定了
+  we're cooked: 我們死定了
+  we're so cooked: 我們死定了
+  he's cooked: 他死定了
+  she's cooked: 她死定了
+  let him cook: 讓他表演
+  let her cook: 讓她表演
+  let me cook: 讓我表演
+  skill issue: 太菜了
+  no cap: 不騙你
+  not gonna lie: 說真的
+  I'm not gonna lie: 說真的
+  ngl: 說真的
+  nerf: 削弱
+  nerfed: 削弱
+  buffed: 增強
+  boss fight: 打王
+  final boss: 最終魔王
+  this boss: 這隻王
+  that boss: 那隻王
+  got camped: 被蹲點
+  hard stuck: 卡關
+  hardstuck: 卡關
+  rage quit: 氣到退出遊戲
+  rage quitting: 氣到退出遊戲
+  spawn point: 重生點
+  respawn: 重生
+  jump scare: 突然嚇人
+  need heals: 需要補血
+  ghosted me: 對我搞失蹤
+  ghosted him: 對他搞失蹤
+  ghosted her: 對她搞失蹤
+  spill the tea: 快爆料
+  pinky promise: 打勾勾約定
+  touch grass: 出門走走
+  down bad: 暈船
+  backseating: 指手畫腳
+  backseat gaming: 下指導棋
+  copium: 自我安慰
+  GG: GG
+  camping in the corner: 蹲在角落
+  watch your six: 小心背後
+  on your six: 在你背後
+  platinum trophy: 白金獎盃
+  this level: 這一關
+  that level: 那一關
+  grind levels: 練等
+  grind more levels: 多練等
+  legendary: 傳說
+  fall damage: 摔落傷害
+  thanks for the sub: 謝謝訂閱
+  thanks for the subs: 謝謝訂閱
+  thank you for the sub: 謝謝訂閱
+  has no chill: 完全失控
+  ate that up: 表現超棒
+  big W: 大勝利
+  that's an L: 太遜了
+  take the L: 認輸
+  himbo: 傻大個
+  tsundere: 傲嬌
+  yandere: 病嬌
+  ship them: 嗑他們的CP
+  headcanon: 腦補的設定
+  hololive: hololive
+  Cecilia: Cecilia
+  Elizabeth: Elizabeth
+  Gigi: Gigi
+  Raora: Raora
+  Ina: Ina
+  Fauna: Fauna
+  Kronii: Kronii
+  Mumei: Mumei
+  Calliope: Calliope
+  Calli: Calli
+  Kiara: Kiara
+  Gura: Gura
+  Amelia: Amelia
+  Baelz: Baelz
+  IRyS: IRyS
+  Shiori: Shiori
+  Bijou: Bijou
+  Nerissa: Nerissa
+  FuwaMoco: FuwaMoco
+  subs-only mode: 訂閱者限定模式
+  members-only: 會員限定
+  unarchived: 不留存檔
+  my build: 我的配裝
+  your build: 你的配裝
+  kiting: 放風箏
+  got sniped: 被狙擊
+  drop here: 跳這裡
+  smurfing: 炸魚
+  I'm tilted: 我心態崩了
+  git gud: 多練練
+  roll for initiative: 擲骰決定先攻
+  it's a shiny: 是異色寶可夢
+  shiny Pokemon: 異色寶可夢
+  that's mid: 很普通
+  so mid: 很普通
+  manifesting: 許願
+  FOMO: 怕錯過
+  simping for: 暈船
+  glazing me: 吹捧我
+  crashed out: 情緒失控
+  peak fiction: 神作
+  let me lock in: 讓我專心
+  lock in: 專心
+  fumbled so hard: 搞砸得很慘
+  caught in 4K: 被抓個正著
+  skill diff: 實力差距
+  skill gap: 實力差距
+  need to tank: 要當坦
+  whiffed: 打空了
+  peel for me: 保護我
+  gank: 抓人
+  jungle gapped: 打野被壓制
+  jungler: 打野
+  creeper: 苦力怕
+  the Nether: 地獄
+  Ender Dragon: 終界龍
+  Enderman: 終界使者
+  Endermen: 終界使者
+  villager: 村民
+  redstone: 紅石
+  bad ending: 壞結局
+  good ending: 好結局
+  true ending: 真結局
+  new game plus: 二周目
+  maxed out: 滿了
+  my aim: 我的準度
+  side quest: 支線任務
+  cutscene: 過場動畫
+  got monetized: 開通營利
+  lurker: 潛水觀眾
+  kigurumi: 布偶裝
+  dakimakura: 抱枕
+  acrylic stand: 壓克力立牌
+  glow stick: 螢光棒
+  song request: 點歌
+  key is too high: Key太高
+  key is too low: Key太低
+  lower the key: 降Key
+  raise the key: 升Key
+  do covers: 翻唱
+  cover song: 翻唱歌曲
+  slid into my DMs: 私訊我
+  my DMs: 我的私訊
+  hiccup: 打嗝
+  TMI: 太多細節了
+  frames are dropping: 掉幀了
+  dropping frames: 掉幀
+  frame drop: 掉幀
+  pop quiz: 隨堂小考
+  finals week: 期末考週
+  nailed it: 做得太完美了
+  I'm so jelly: 我好羨慕
+  so extra: 太浮誇了
+  read the room: 看一下氣氛
+  love-bombed: 狂獻殷勤

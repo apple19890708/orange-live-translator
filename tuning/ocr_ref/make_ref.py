@@ -55,9 +55,9 @@ def download(url: str, height: int = 720) -> tuple[Path, Path | None, dict]:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import yt_gate
 
-    yt_gate.before_download()   # 一天最多 3 部、隔 2 小時，避免被 YouTube 擋（12-25）
+    yt_gate.before_download()   # 兩部之間隔 2 小時，避免一次請求太多（12-25）
     CACHE.mkdir(parents=True, exist_ok=True)
-    base = {"quiet": True, "noplaylist": True, "no_warnings": True, "noprogress": True, **yt_gate.YDL_SLEEP}
+    base = {"quiet": True, "noplaylist": True, "noprogress": True, **yt_gate.YDL_SLEEP}
     try:
         with yt_dlp.YoutubeDL({**base, "format": f"bv*[height<={height}][ext=mp4]/bv*[height<={height}]",
                                "outtmpl": str(CACHE / "%(id)s.video.%(ext)s")}) as y:

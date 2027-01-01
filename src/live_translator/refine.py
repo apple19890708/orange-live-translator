@@ -34,9 +34,10 @@ class Line:
 
 
 def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: list[Line] | None = None,
-                    titles: list[tuple[float, str]] | None = None) -> list[Line]:
+                    titles: list[tuple[float, str]] | None = None, separator=None) -> list[Line]:
     """離線辨識整段音訊，回傳依句號切好的句子。live＝同一場的即時字幕（refine.fill_from_live 用來補漏聽）。
-    titles＝錄音旁 .meta.json 的（秒數, 分頁標題），refine.song_whole: auto 用來判斷是不是歌回。"""
+    titles＝錄音旁 .meta.json 的（秒數, 分頁標題），refine.song_whole: auto 用來判斷是不是歌回。
+    separator＝去伴奏工具（separate.Separator）；沒給就看 refine.song_separate 要不要自己載入。"""
     from .asr.streamer import WhisperEngine
 
     rcfg = dict(cfg.get("refine") or {})
@@ -50,11 +51,14 @@ def transcribe_file(audio: np.ndarray, cfg, engine=None, progress=None, live: li
         lines = _retry_stuck(audio, engine, rcfg, lang, lines)
     if live and rcfg.get("fill_from_live", True):
         lines = _fill_live_gaps(audio, engine, rcfg, lang, lines, live)
+    if rcfg.get("fill_loud", False):
+        lines = _fill_loud_gaps(audio, engine, rcfg, lang, lines)
     if rcfg.get("collapse_repeats", True):
         lines = collapse_repeats(lines)
     mode = str(rcfg.get("song_whole", "off"))
     if mode in ("auto", "on", "True"):
-        lines = _relisten_songs(audio, engine, rcfg, lang, lines, None if mode != "auto" else titles or [])
+        lines = _relisten_songs(audio, engine, rcfg, lang, lines, None if mode != "auto" else titles or [],
+                                separator)
     return lines
 
 
@@ -86,7 +90,7 @@ def song_spans(audio: np.ndarray, lead: float = 8.0, tail: float = 5.0, join: fl
 
 
 def _relisten_songs(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[Line],
-                    titles: list[tuple[float, str]] | None) -> list[Line]:
+                    titles: list[tuple[float, str]] | None, separator=None) -> list[Line]:
     """歌曲時段整段重聽：不用 VAD、不沿用前文、先調大聲（E244）。VAD 常把輕柔的歌聲整首判成沒人說話，
     精聽整首漏掉。聊天時段的句子完全不動。titles=None：不看標題。"""
     from .asr.song import is_song_title, looks_babble
@@ -94,19 +98,23 @@ def _relisten_songs(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: lis
     if titles is not None and not any(is_song_title(t) for _, t in titles):
         return lines
     dbfs = float(rcfg.get("song_dbfs", -22))
+    budget = float(rcfg.get("song_separate_max_min", 30)) * 60   # 去伴奏很慢，整場最多處理幾秒
     for a, b in song_spans(audio):
         if titles is not None:
             from .overlay.records import title_at
 
             if not is_song_title(title_at(titles, (a + b) / 2) or ""):
                 continue
-        seg = audio[int(a * 16000):int(b * 16000)]
-        rms = float(np.sqrt(np.mean(seg * seg)))
-        seg = (seg * min(8.0, 10 ** (dbfs / 20) / max(1e-4, rms))).astype(np.float32)
+        seg = _louder(audio[int(a * 16000):int(b * 16000)], dbfs)
         new: list[Line] = []
         for ln in _transcribe(seg, engine, rcfg, lang, False, offset=a, vad=False, min_logprob=-0.8):
             if a <= (ln.start + ln.end) / 2 <= b and not looks_babble(ln.source, [n.source for n in new[-3:]]):
                 new.append(ln)
+        if separator is None and rcfg.get("song_separate", False):
+            separator = _load_separator(rcfg)
+        if separator:
+            new, used = _fill_song_gaps(audio, engine, rcfg, lang, new, a, b, separator, dbfs, budget)
+            budget -= used
         old = [ln for ln in lines if a <= (ln.start + ln.end) / 2 <= b]
         # 重聽反而少很多字，或平均每秒不到 0.8 個字：聽不懂的歌（搖滾實測每秒約 0.4 字，而且一半是亂編；
         # 聽得懂的歌約 1.3 字以上），保留原本的
@@ -116,6 +124,69 @@ def _relisten_songs(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: lis
         drop = {id(o) for o in old}
         lines = sorted([ln for ln in lines if id(ln) not in drop] + new, key=lambda ln: ln.start)
     return lines
+
+
+def _louder(x: np.ndarray, dbfs: float) -> np.ndarray:
+    rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+    return (x * min(8.0, 10 ** (dbfs / 20) / max(1e-4, rms))).astype(np.float32)
+
+
+def _load_separator(rcfg: dict):
+    """去伴奏模型沒下載或載入失敗就不用（回傳 False，這一場不再試），精聽照常。"""
+    from .separate import Separator, model_path
+
+    if not model_path().exists():
+        print(f"[refine] 找不到去伴奏模型 {model_path()}，歌曲照原本的方式聽")
+        return False
+    try:
+        return Separator(threads=int(rcfg.get("song_separate_threads", 4)))
+    except Exception as e:  # noqa: BLE001
+        print(f"[refine] 去伴奏模型載入失敗：{e!r}")
+        return False
+
+
+# 唱歌的空白處偶爾只吐這些（平常聊天真的會講，所以只在這裡擋；E256 搖滾錄音 5 句都是編的）
+_SONG_OUTRO = re.compile(r"(?:お疲れ(?:様|さま)(?:でした|です)|この動画.*|.*字幕.*作成.*|ご了承ください|また次の動画で.*)[。！!\s]*")
+
+
+def _fill_song_gaps(audio: np.ndarray, engine, rcfg: dict, lang: str, new: list[Line], a: float, b: float,
+                    separator, dbfs: float, budget: float) -> tuple[list[Line], float]:
+    """歌裡空了 song_separate_gap_s 秒以上、一個字都沒聽到的地方：去掉伴奏再聽一次補上（E256）。
+    伴奏大聲時 Whisper 整個 30 秒只會吐片尾客套話，被幻覺規則丟掉就整段漏掉。回傳（句子, 處理了幾秒）。"""
+    from .asr.song import looks_babble
+
+    need = float(rcfg.get("song_separate_gap_s", 12))
+
+    def gaps(lines: list[Line], lo: float, hi: float) -> list[tuple[float, float]]:
+        out, prev = [], lo
+        for ln in sorted(lines, key=lambda x: x.start) + [Line(hi, hi, "")]:
+            if ln.start - prev >= need:
+                out.append((prev, min(ln.start, hi)))
+            prev = max(prev, ln.end)
+        return out
+
+    added: list[Line] = []
+    used = 0.0
+    for g0, g1 in gaps(new, a, b):
+        a0, b0 = max(a, g0 - 1), min(b, g1 + 1)
+        if used + b0 - a0 > budget:
+            continue
+        used += b0 - a0
+        voice = separator.vocals(audio[int(a0 * 16000):int(b0 * 16000)])
+        got: list[Line] = []
+        # Whisper 一次看 30 秒，起點差一點就可能整個窗口又漏掉：還空著的地方換個起點再聽一次（聲音已經分離好，很快）
+        for _ in range(2):
+            for x0, x1 in gaps(got, g0, g1):
+                c0, c1 = max(a0, x0 - 1), min(b0, x1 + 1)
+                seg = _louder(voice[int((c0 - a0) * 16000):int((c1 - a0) * 16000)], dbfs)
+                fresh: list[Line] = []
+                for ln in _transcribe(seg, engine, rcfg, lang, False, offset=c0, vad=False, min_logprob=-0.8):
+                    if (x0 <= (ln.start + ln.end) / 2 <= x1 and not _SONG_OUTRO.fullmatch(ln.source)
+                            and not looks_babble(ln.source, [n.source for n in fresh[-3:]])):
+                        fresh.append(ln)
+                got += fresh
+        added += got
+    return sorted(new + added, key=lambda x: x.start), used
 
 
 def _norm_len(text: str) -> int:
@@ -164,6 +235,41 @@ def _fill_live_gaps(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: lis
         ref = _NORM.sub("", "".join(lv.source for lv in live if lv.start < b and lv.end > a))
         if SequenceMatcher(None, got, ref).ratio() >= agree:
             added.extend(new)
+    return sorted(lines + added, key=lambda ln: ln.start) if added else lines
+
+
+def loud_gaps(audio: np.ndarray, lines: list[Line], rms: float = 0.05, shortest: float = 2.0,
+              quiet: float = 0.3, pad: float = 0.3) -> list[tuple[float, float]]:
+    """持續大聲（中間安靜不超過 quiet 秒）shortest 秒以上、精聽卻一個字都沒有的時段。
+    激動大喊、尖叫時人聲偵測會整段判成沒人說話（I28），那段聲音根本沒交給 Whisper。"""
+    hop = 1600
+    n = audio.size // hop
+    if not n:
+        return []
+    loud = np.sqrt(np.mean(audio[: n * hop].reshape(n, hop) ** 2, axis=1)) >= rms
+    for ln in lines:
+        loud[max(0, int((ln.start - pad) * 10)):max(0, int(np.ceil((ln.end + pad) * 10)))] = False
+    out: list[list[int]] = []
+    for i in np.flatnonzero(loud):
+        if out and i - out[-1][1] <= quiet * 10:
+            out[-1][1] = int(i) + 1
+        else:
+            out.append([int(i), int(i) + 1])
+    return [(a / 10, b / 10) for a, b in out if b - a >= shortest * 10]
+
+
+def _fill_loud_gaps(audio: np.ndarray, engine, rcfg: dict, lang: str, lines: list[Line]) -> list[Line]:
+    """大聲但沒有字的時段：不先判斷有沒有人聲，直接聽一次補上。沒把握的、叫聲、重複的字不補。"""
+    from .asr.song import looks_babble
+
+    added: list[Line] = []
+    for a, b in loud_gaps(audio, lines, float(rcfg.get("fill_loud_rms", 0.05)), float(rcfg.get("fill_loud_s", 2.0))):
+        a0, b0 = max(0.0, a - 0.5), min(audio.size / 16000, b + 0.5)
+        for ln in _transcribe(audio[int(a0 * 16000):int(b0 * 16000)], engine, rcfg, lang, False, offset=a0,
+                              vad=False, min_logprob=float(rcfg.get("fill_loud_logprob", -0.8))):
+            if (a <= (ln.start + ln.end) / 2 <= b and not _shout(ln.source) and not _SONG_OUTRO.fullmatch(ln.source)
+                    and not looks_babble(ln.source, [n.source for n in added[-3:]])):
+                added.append(ln)
     return sorted(lines + added, key=lambda ln: ln.start) if added else lines
 
 

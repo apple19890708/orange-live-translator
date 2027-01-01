@@ -54,10 +54,10 @@ def download(vid: str) -> tuple[Path, Path, dict]:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import yt_gate
 
-    yt_gate.before_download()   # 一天最多 3 部、隔 2 小時，避免被 YouTube 擋（12-25）
+    yt_gate.before_download()   # 兩部之間隔 2 小時，避免一次請求太多（12-25）
     CACHE.mkdir(parents=True, exist_ok=True)
     for kind, fmt in (("video", "bv*[height<=720][ext=mp4]/bv*[height<=720]"), ("audio", "ba[ext=m4a]/ba")):
-        subprocess.run([str(YTDLP), "-q", "--no-warnings", *yt_gate.CLI_SLEEP, "-f", fmt, "--write-info-json",
+        subprocess.run([str(YTDLP), "-q", *yt_gate.CLI_SLEEP, "-f", fmt, "--write-info-json",
                         "-o", str(CACHE / f"%(id)s.{kind}.%(ext)s"), "--", vid], check=False)
         if not any(p.suffix in (".mp4", ".webm", ".m4a", ".opus") for p in CACHE.glob(f"{vid}.{kind}.*")):
             yt_gate.refused()   # 4 小時後才能再試

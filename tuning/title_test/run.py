@@ -35,6 +35,7 @@ def main() -> None:
     ap.add_argument("--set", action="append", default=[])
     ap.add_argument("--file", default="titles.yaml", help="titles.yaml（作品名）或 daily.yaml（日常用語）、members.yaml（成員名字）、slang.yaml（遊戲術語、網路用語）")
     ap.add_argument("--bare", action="store_true")
+    ap.add_argument("--lang", default="ja", help="題目的語言：ja、en（en 用英文翻譯模型）")
     a = ap.parse_args()
     data = yaml.safe_load((HERE / a.file).read_text(encoding="utf-8"))
     cfg = load_config()
@@ -53,7 +54,7 @@ def main() -> None:
             for s in SENT[kind]:
                 src = s.format(name)
                 w = TranslationWorker(tr, lambda e: None, 0)
-                res = w._translate([SubtitleEvent(n, "final", src, start=0, end=1, lang="ja")])
+                res = w._translate([SubtitleEvent(n, "final", src, start=0, end=1, lang=a.lang)])
                 tgt = res[0].target if res else ""
                 n += 1
                 if re.search("|".join(map(re.escape, want.split("|"))), tgt or "", re.I):
